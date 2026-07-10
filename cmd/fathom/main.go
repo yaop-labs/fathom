@@ -183,7 +183,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "open store: %v\n", err)
 			os.Exit(1)
 		}
-		entry, err := engine.IngestSegment(segment)
+		entry, err := engine.IngestEvents(id, eventAtoms, options)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "store ingest: %v\n", err)
 			os.Exit(1)

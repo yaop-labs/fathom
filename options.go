@@ -4,6 +4,10 @@ type EncodeOptions struct {
 	MinMotifSupport   int     `json:"min_motif_support"`
 	RawThreshold      float64 `json:"raw_threshold"`
 	ResidualThreshold float64 `json:"residual_threshold"`
+	// KnownServices lists services the store has already observed; events
+	// from any other service score as "unseen_service". Empty means no prior
+	// knowledge: the unseen term is skipped entirely.
+	KnownServices []string `json:"known_services,omitempty"`
 }
 
 func DefaultEncodeOptions() EncodeOptions {

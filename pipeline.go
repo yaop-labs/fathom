@@ -231,7 +231,7 @@ func LearnMotifs(events []EventAtom, minSupport int) []Motif {
 	return motifs
 }
 
-func ScoreEvent(event EventAtom, motifLookup map[string]string) (float64, string) {
+func ScoreEvent(event EventAtom, motifLookup map[string]string, knownServices map[string]bool) (float64, string) {
 	score := 0.0
 	reasons := []string{}
 	if event.StatusCode != "" && event.StatusCode != "ok" {
@@ -242,7 +242,7 @@ func ScoreEvent(event EventAtom, motifLookup map[string]string) (float64, string
 		score += 2
 		reasons = append(reasons, "high_severity_log")
 	}
-	if !knownService(event.ServiceName) {
+	if len(knownServices) > 0 && !knownServices[event.ServiceName] {
 		score += 1.5
 		reasons = append(reasons, "unseen_service")
 	}
@@ -283,9 +283,14 @@ func EncodeSegmentWithOptions(events []EventAtom, segmentID string, options Enco
 		}
 	}
 
+	knownServices := make(map[string]bool, len(options.KnownServices))
+	for _, service := range options.KnownServices {
+		knownServices[service] = true
+	}
+
 	retained := make([]RetainedEvent, 0, len(ordered))
 	for _, event := range ordered {
-		score, reason := ScoreEvent(event, motifLookup)
+		score, reason := ScoreEvent(event, motifLookup, knownServices)
 		motifID := motifLookup[event.Signature().Key()]
 		retention := RetainSketchOnly
 		switch {
@@ -356,15 +361,6 @@ func SegmentSummary(segment Segment) Summary {
 		RetentionClasses: retention,
 		Reasons:          reasons,
 		TopMotifs:        topMotifs,
-	}
-}
-
-func knownService(service string) bool {
-	switch service {
-	case "checkout", "cart", "payment", "inventory":
-		return true
-	default:
-		return false
 	}
 }
 

@@ -54,8 +54,36 @@ func (e *Engine) IngestEvents(segmentID string, events []EventAtom, options Enco
 	if segmentID == "" {
 		segmentID = StableID("segment", time.Now().UTC().UnixNano(), len(events))
 	}
+	if len(options.KnownServices) == 0 {
+		known, err := e.KnownServices()
+		if err != nil {
+			return CatalogEntry{}, err
+		}
+		options.KnownServices = known
+	}
 	segment := EncodeSegmentWithOptions(events, segmentID, options)
 	return e.IngestSegment(segment)
+}
+
+// KnownServices returns the union of services observed by segments already in
+// the catalog, sorted. Scoring treats anything outside this set as unseen, so
+// the set must reflect the store state before the current batch.
+func (e *Engine) KnownServices() ([]string, error) {
+	catalog, err := e.LoadCatalog()
+	if err != nil {
+		return nil, err
+	}
+	services := map[string]bool{}
+	for _, entry := range catalog.Segments {
+		index, err := ReadBestSegmentIndex(filepath.Join(e.Root, entry.Path))
+		if err != nil {
+			return nil, fmt.Errorf("read index %s: %w", entry.SegmentID, err)
+		}
+		for _, service := range index.Services {
+			services[service] = true
+		}
+	}
+	return sortedKeys(services), nil
 }
 
 func (e *Engine) IngestSegment(segment Segment) (CatalogEntry, error) {

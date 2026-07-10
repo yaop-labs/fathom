@@ -3,6 +3,7 @@ package fathom
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -380,5 +381,26 @@ func TestOTLPJSONSpanWithoutEndGetsNoLatency(t *testing.T) {
 	}
 	if latency, ok := floatAttr(events[0].Attrs, "latency_ms"); ok {
 		t.Fatalf("expected no latency_ms for span without end timestamp, got %v", latency)
+	}
+}
+
+func TestScoreEventUnseenServiceAgainstKnownSet(t *testing.T) {
+	event := EventAtom{SignalKind: SignalSpan, ServiceName: "beta", StatusCode: "ok"}
+	known := map[string]bool{"alpha": true}
+
+	_, reason := ScoreEvent(event, nil, known)
+	if !strings.Contains(reason, "unseen_service") {
+		t.Fatalf("beta not in known set, expected unseen_service, got %q", reason)
+	}
+
+	event.ServiceName = "alpha"
+	_, reason = ScoreEvent(event, nil, known)
+	if strings.Contains(reason, "unseen_service") {
+		t.Fatalf("alpha is known, got %q", reason)
+	}
+
+	_, reason = ScoreEvent(event, nil, nil)
+	if strings.Contains(reason, "unseen_service") {
+		t.Fatalf("empty known set means no prior knowledge, got %q", reason)
 	}
 }

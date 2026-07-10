@@ -1,6 +1,7 @@
 package fathom
 
 import (
+	"strings"
 	"sync"
 	"testing"
 )
@@ -242,5 +243,50 @@ func TestCatalogReadsAreConsistentDuringWrites(t *testing.T) {
 		if len(loaded.Segments) != len(catalog.Segments) {
 			t.Fatalf("partial catalog read: got %d segments, want %d", len(loaded.Segments), len(catalog.Segments))
 		}
+	}
+}
+
+func TestUnseenServiceIsLearnedFromStore(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+
+	span := func(id, service string) EventAtom {
+		end := baseTS + 50_000_000
+		return EventAtom{
+			EventID:       id,
+			TsStartNS:     baseTS,
+			TsEndNS:       &end,
+			SignalKind:    SignalSpan,
+			ServiceName:   service,
+			TraceID:       "trace-" + id,
+			SpanID:        "span-" + id,
+			OperationName: "GET /x",
+			StatusCode:    "ok",
+		}
+	}
+
+	if _, err := engine.IngestEvents("seg-first", []EventAtom{span("a1", "alpha")}, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest first: %v", err)
+	}
+	entry, err := engine.IngestEvents("seg-second", []EventAtom{span("a2", "alpha"), span("b1", "beta")}, DefaultEncodeOptions())
+	if err != nil {
+		t.Fatalf("ingest second: %v", err)
+	}
+
+	segment, err := engine.LoadSegment(entry)
+	if err != nil {
+		t.Fatalf("load second segment: %v", err)
+	}
+	reasons := map[string]string{}
+	for _, retained := range segment.Events {
+		reasons[retained.Event.ServiceName] = retained.Reason
+	}
+	if strings.Contains(reasons["alpha"], "unseen_service") {
+		t.Fatalf("alpha was already known to the store, got reason %q", reasons["alpha"])
+	}
+	if !strings.Contains(reasons["beta"], "unseen_service") {
+		t.Fatalf("beta is new to the store, expected unseen_service, got %q", reasons["beta"])
 	}
 }
