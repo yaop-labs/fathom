@@ -1,0 +1,98 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "checkout" } },
+          { "key": "deployment.environment", "value": { "stringValue": "dev" } }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "trace-a",
+              "spanId": "span-a1",
+              "name": "POST /checkout",
+              "startTimeUnixNano": "1700000000000000000",
+              "endTimeUnixNano": "1700000000040000000",
+              "attributes": [
+                { "key": "http.method", "value": { "stringValue": "POST" } }
+              ],
+              "status": { "code": "STATUS_CODE_OK" }
+            },
+            {
+              "traceId": "trace-a",
+              "spanId": "span-a2",
+              "parentSpanId": "span-a1",
+              "name": "POST /charge",
+              "startTimeUnixNano": "1700000000010000000",
+              "endTimeUnixNano": "1700000000200000000",
+              "attributes": [
+                { "key": "http.method", "value": { "stringValue": "POST" } }
+              ],
+              "status": { "code": "STATUS_CODE_ERROR" }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "checkout" } }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "logRecords": [
+            {
+              "timeUnixNano": "1700000000200000100",
+              "traceId": "trace-a",
+              "spanId": "span-a2",
+              "severityText": "ERROR",
+              "severityNumber": 17,
+              "body": { "stringValue": "payment provider timeout" },
+              "attributes": [
+                { "key": "exception.type", "value": { "stringValue": "TimeoutError" } }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "checkout" } }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "metrics": [
+            {
+              "name": "request.duration",
+              "unit": "ms",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000000200000200",
+                    "asDouble": 190.0,
+                    "attributes": [
+                      { "key": "operation", "value": { "stringValue": "POST /charge" } }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+

@@ -1,0 +1,193 @@
+package fathom
+
+import (
+	"sync"
+	"testing"
+)
+
+func TestEngineIngestsAndQueriesMultipleSegments(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+
+	first := EncodeSegmentWithOptions(SyntheticEvents(120, 101), "seg-a", DefaultEncodeOptions())
+	second := EncodeSegmentWithOptions(SyntheticEvents(140, 202), "seg-b", DefaultEncodeOptions())
+	if _, err := engine.IngestSegment(first); err != nil {
+		t.Fatalf("ingest first: %v", err)
+	}
+	if _, err := engine.IngestSegment(second); err != nil {
+		t.Fatalf("ingest second: %v", err)
+	}
+
+	reopened, err := OpenEngine(engine.Root)
+	if err != nil {
+		t.Fatalf("reopen engine: %v", err)
+	}
+	stats, err := reopened.Stats()
+	if err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if stats.SegmentCount != 2 {
+		t.Fatalf("expected 2 segments, got %+v", stats)
+	}
+	if stats.EventCount != len(first.Events)+len(second.Events) {
+		t.Fatalf("unexpected event count: %+v", stats)
+	}
+
+	merged, err := reopened.MergedSegment()
+	if err != nil {
+		t.Fatalf("merged: %v", err)
+	}
+	if len(merged.Events) != stats.EventCount {
+		t.Fatalf("merged event count mismatch: %d vs %d", len(merged.Events), stats.EventCount)
+	}
+	if len(TopErrors(merged, 5)) == 0 {
+		t.Fatal("expected cross-segment top errors")
+	}
+	queries, err := reopened.Queries()
+	if err != nil {
+		t.Fatalf("queries: %v", err)
+	}
+	if len(queries.P99LatencyByService) == 0 {
+		t.Fatal("expected p99 query results")
+	}
+
+	traceID := firstTraceID(first)
+	planned, err := reopened.QueriesWithPlan(QueryFilter{Kind: QueryTraceID, TraceID: traceID})
+	if err != nil {
+		t.Fatalf("planned trace query: %v", err)
+	}
+	if planned.Plan.SegmentsScanned != 1 || planned.Plan.SegmentsSkipped != 1 {
+		t.Fatalf("expected trace query to prune one segment, got %+v", planned.Plan)
+	}
+	if !planned.Partial {
+		t.Fatal("expected trace query to use partial compact reads")
+	}
+	if len(planned.Results.TraceByID) == 0 {
+		t.Fatal("expected trace query results")
+	}
+	if planned.RecordsRead != len(planned.Results.TraceByID) {
+		t.Fatalf("records read should match trace result size: %+v", planned)
+	}
+	if planned.BytesRead == 0 {
+		t.Fatalf("expected trace query byte accounting: %+v", planned)
+	}
+
+	errorPlanned, err := reopened.QueriesWithPlan(QueryFilter{Kind: QueryTopErrors, ErrorsOnly: true})
+	if err != nil {
+		t.Fatalf("planned error query: %v", err)
+	}
+	if errorPlanned.Plan.SegmentsScanned == 0 {
+		t.Fatalf("expected error query to scan at least one segment: %+v", errorPlanned.Plan)
+	}
+	if !errorPlanned.Partial {
+		t.Fatal("expected error query to use partial compact reads")
+	}
+	if errorPlanned.RecordsRead == 0 || errorPlanned.RecordsRead >= stats.EventCount {
+		t.Fatalf("expected error query to read subset of records, got %+v", errorPlanned)
+	}
+	if errorPlanned.BytesRead == 0 {
+		t.Fatalf("expected error query byte accounting: %+v", errorPlanned)
+	}
+
+	servicePlanned, err := reopened.QueriesWithPlan(QueryFilter{Kind: QueryServiceP99, Service: "fraud"})
+	if err != nil {
+		t.Fatalf("planned service query: %v", err)
+	}
+	if !servicePlanned.Partial {
+		t.Fatal("expected service query to use partial compact reads")
+	}
+	if servicePlanned.RecordsRead == 0 || servicePlanned.RecordsRead >= stats.EventCount {
+		t.Fatalf("expected service query to read subset of records, got %+v", servicePlanned)
+	}
+	if servicePlanned.BytesRead == 0 {
+		t.Fatalf("expected service query byte accounting: %+v", servicePlanned)
+	}
+	if _, ok := servicePlanned.Results.P99LatencyByService["fraud"]; !ok {
+		t.Fatalf("expected fraud p99 result: %+v", servicePlanned.Results)
+	}
+
+	bundle, err := reopened.Explain(ExplainFilter{Service: "payment", MetricName: "latency_p99", Limit: 3})
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	if bundle.Service != "payment" || len(bundle.SlowTraces) == 0 {
+		t.Fatalf("expected payment slow traces: %+v", bundle)
+	}
+	if len(bundle.CandidateCauses) == 0 || len(bundle.Evidence) == 0 {
+		t.Fatalf("expected candidate causes and evidence: %+v", bundle)
+	}
+	if !bundle.Partial || bundle.RecordsRead == 0 || bundle.RecordsRead >= 30 {
+		t.Fatalf("expected partial explain reads: %+v", bundle)
+	}
+	if !bundle.IndexOnly {
+		t.Fatalf("expected index-only explain path: %+v", bundle)
+	}
+	if bundle.BytesRead != 0 {
+		t.Fatalf("index-only explain should not read compact event bytes: %+v", bundle)
+	}
+
+	recall, err := reopened.ExplainRecall(ExplainFilter{Service: "payment", MetricName: "latency_p99", Limit: 3})
+	if err != nil {
+		t.Fatalf("explain recall: %v", err)
+	}
+	if recall.SlowTraceRecall != 1 || recall.RelatedLogRecall != 1 || !recall.TopCandidateMatch {
+		t.Fatalf("expected exact explain recall on synthetic data: %+v", recall)
+	}
+	if !recall.IndexedIndexOnly || recall.IndexedBytesRead != 0 || recall.FullRecordsRead != stats.EventCount {
+		t.Fatalf("unexpected explain recall accounting: %+v", recall)
+	}
+
+	readiness, err := reopened.Readiness(ExplainFilter{Service: "payment", MetricName: "latency_p99", Limit: 3})
+	if err != nil {
+		t.Fatalf("readiness: %v", err)
+	}
+	if !readiness.ReadyForProject {
+		t.Fatalf("expected synthetic readiness gate to pass: %+v", readiness)
+	}
+}
+
+func TestEngineConcurrentIngestPreservesCatalogEntries(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+
+	segments := []Segment{
+		EncodeSegmentWithOptions(SyntheticEvents(20, 701), "concurrent-a", DefaultEncodeOptions()),
+		EncodeSegmentWithOptions(SyntheticEvents(20, 702), "concurrent-b", DefaultEncodeOptions()),
+		EncodeSegmentWithOptions(SyntheticEvents(20, 703), "concurrent-c", DefaultEncodeOptions()),
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(segments))
+	for _, segment := range segments {
+		segment := segment
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := engine.IngestSegment(segment)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("ingest: %v", err)
+		}
+	}
+
+	reopened, err := OpenEngine(engine.Root)
+	if err != nil {
+		t.Fatalf("reopen engine: %v", err)
+	}
+	stats, err := reopened.Stats()
+	if err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if stats.SegmentCount != len(segments) {
+		t.Fatalf("expected %d catalog entries, got %+v", len(segments), stats)
+	}
+}
