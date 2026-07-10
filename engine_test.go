@@ -191,3 +191,56 @@ func TestEngineConcurrentIngestPreservesCatalogEntries(t *testing.T) {
 		t.Fatalf("expected %d catalog entries, got %+v", len(segments), stats)
 	}
 }
+
+func TestCatalogReadsAreConsistentDuringWrites(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+
+	catalog := Catalog{FormatVersion: "cros-engine-0"}
+	for i := range 4000 {
+		catalog.Segments = append(catalog.Segments, CatalogEntry{
+			SegmentID: StableID("consistency", i),
+			Path:      "segments/" + StableID("consistency", i),
+			CreatedAt: "2026-07-10T00:00:00Z",
+		})
+	}
+	if err := engine.writeCatalog(catalog); err != nil {
+		t.Fatalf("seed catalog: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var writerErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(stop)
+		for range 40 {
+			if err := engine.writeCatalog(catalog); err != nil {
+				writerErr = err
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-stop:
+			wg.Wait()
+			if writerErr != nil {
+				t.Fatalf("writer: %v", writerErr)
+			}
+			return
+		default:
+		}
+		loaded, err := engine.LoadCatalog()
+		if err != nil {
+			t.Fatalf("torn catalog read during concurrent write: %v", err)
+		}
+		if len(loaded.Segments) != len(catalog.Segments) {
+			t.Fatalf("partial catalog read: got %d segments, want %d", len(loaded.Segments), len(catalog.Segments))
+		}
+	}
+}

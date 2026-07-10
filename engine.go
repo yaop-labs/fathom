@@ -345,13 +345,42 @@ func (e *Engine) appendCatalog(entry CatalogEntry) error {
 	return e.writeCatalog(catalog)
 }
 
+// writeCatalog replaces catalog.json atomically (temp file + rename), so
+// concurrent readers always observe a complete catalog and a crash mid-write
+// cannot corrupt the store's only entry point.
 func (e *Engine) writeCatalog(catalog Catalog) error {
 	data, err := json.MarshalIndent(catalog, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(filepath.Join(e.Root, "catalog.json"), data, 0o644)
+	tmp, err := os.CreateTemp(e.Root, "catalog-*.tmp")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(e.Root, "catalog.json")); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return nil
 }
 
 func MergeSegments(segments []Segment) Segment {
