@@ -71,9 +71,6 @@ func (e *Engine) Explain(filter ExplainFilter) (IncidentBundle, error) {
 	if filter.Limit <= 0 {
 		filter.Limit = 5
 	}
-	if filter.MetricName == "" {
-		filter.MetricName = "latency_p99"
-	}
 	queryFilter := QueryFilter{
 		Kind:    QueryAll,
 		Service: filter.Service,
@@ -355,7 +352,7 @@ func metricSignals(events []EventAtom, filter ExplainFilter, limit int) []Metric
 		if filter.Service != "" && event.ServiceName != filter.Service {
 			continue
 		}
-		if filter.MetricName != "" && filter.MetricName != "latency_p99" && event.MetricName != filter.MetricName {
+		if filter.MetricName != "" && event.MetricName != filter.MetricName {
 			continue
 		}
 		if !eventInWindow(event, filter.StartNS, filter.EndNS) || event.NumericValue == nil {

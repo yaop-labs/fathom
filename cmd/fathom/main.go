@@ -36,7 +36,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8099", "listen address for -serve")
 	traceID := flag.String("trace-id", "", "store query trace id filter")
 	service := flag.String("service", "", "store query service filter")
-	metric := flag.String("metric", "latency_p99", "metric name for -explain")
+	metric := flag.String("metric", "", "metric name filter for -explain (empty matches all metrics)")
 	limit := flag.Int("limit", 5, "result limit for -explain")
 	errorsOnly := flag.Bool("errors-only", false, "store query only segments with errors")
 	startNS := flag.Int64("start-ns", 0, "store query inclusive start timestamp in unix nanos")

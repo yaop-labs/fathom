@@ -207,7 +207,7 @@ func explainFilterFromRequest(r *http.Request) ExplainFilter {
 	query := r.URL.Query()
 	return ExplainFilter{
 		Service:    query.Get("service"),
-		MetricName: valueOrDefault(query.Get("metric"), "latency_p99"),
+		MetricName: query.Get("metric"),
 		StartNS:    parseInt64Query(query.Get("start_ns")),
 		EndNS:      parseInt64Query(query.Get("end_ns")),
 		Limit:      int(parseInt64Default(query.Get("limit"), 5)),

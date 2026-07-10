@@ -404,3 +404,25 @@ func TestScoreEventUnseenServiceAgainstKnownSet(t *testing.T) {
 		t.Fatalf("empty known set means no prior knowledge, got %q", reason)
 	}
 }
+
+func TestMetricSignalsFilterByExactName(t *testing.T) {
+	value := 10.0
+	other := 20.0
+	events := []EventAtom{
+		{EventID: "m1", TsStartNS: baseTS, SignalKind: SignalMetric, ServiceName: "svc", MetricName: "requests_total", NumericValue: &value},
+		{EventID: "m2", TsStartNS: baseTS, SignalKind: SignalMetric, ServiceName: "svc", MetricName: "queue_depth", NumericValue: &other},
+	}
+
+	all := metricSignals(events, ExplainFilter{Service: "svc"}, 10)
+	if len(all) != 2 {
+		t.Fatalf("empty metric filter must match all metrics, got %+v", all)
+	}
+	one := metricSignals(events, ExplainFilter{Service: "svc", MetricName: "queue_depth"}, 10)
+	if len(one) != 1 || one[0].MetricName != "queue_depth" {
+		t.Fatalf("expected only queue_depth, got %+v", one)
+	}
+	none := metricSignals(events, ExplainFilter{Service: "svc", MetricName: "latency_p99"}, 10)
+	if len(none) != 0 {
+		t.Fatalf("latency_p99 is a literal metric name, not a wildcard; got %+v", none)
+	}
+}
