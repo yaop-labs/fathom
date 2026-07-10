@@ -14,7 +14,10 @@ type ExplainFilter struct {
 	Limit      int    `json:"limit,omitempty"`
 	// Ranking picks the candidate-cause order: "exclusive" (default) ranks by
 	// self time so root spans stop absorbing child latency; "inclusive" keeps
-	// the legacy total-latency order.
+	// the legacy total-latency order; "degradation" contrasts in-window self
+	// time against the pre-window baseline of the same operation (requires
+	// StartNS), so chronically slow but stable operations stop outranking the
+	// operation that actually changed.
 	Ranking string `json:"ranking,omitempty"`
 }
 
@@ -71,12 +74,23 @@ type CandidateCause struct {
 	// ExclusiveAvgLatencyMS averages span self time (latency minus direct
 	// children), the default ranking signal.
 	ExclusiveAvgLatencyMS float64 `json:"exclusive_avg_latency_ms,omitempty"`
-	ErrorCount            int     `json:"error_count,omitempty"`
+	// DegradationRatio is in-window exclusive latency over the pre-window
+	// baseline for the same operation (populated by ranking=degradation).
+	DegradationRatio float64 `json:"degradation_ratio,omitempty"`
+	ErrorCount       int     `json:"error_count,omitempty"`
 }
 
 func (e *Engine) Explain(filter ExplainFilter) (IncidentBundle, error) {
 	if filter.Limit <= 0 {
 		filter.Limit = 5
+	}
+	var preStats map[string]opBaseline
+	if filter.Ranking == "degradation" && filter.StartNS > 0 {
+		var err error
+		preStats, err = e.preWindowExclusiveStats(filter.StartNS)
+		if err != nil {
+			return IncidentBundle{}, err
+		}
 	}
 	queryFilter := QueryFilter{
 		Kind:    QueryAll,
@@ -94,7 +108,7 @@ func (e *Engine) Explain(filter ExplainFilter) (IncidentBundle, error) {
 			return IncidentBundle{}, err
 		}
 		filter.Service = firstService(segment)
-		return buildIncidentBundle(filter, plan, eventsFromSegment(segment), eventsFromSegment(segment), false, false, len(segment.Events), 0), nil
+		return buildIncidentBundle(filter, plan, eventsFromSegment(segment), eventsFromSegment(segment), false, false, len(segment.Events), 0, preStats), nil
 	}
 
 	serviceEvents, traceEvents, recordsRead, bytesRead, err := e.explainPartialEvents(plan, filter)
@@ -106,9 +120,46 @@ func (e *Engine) Explain(filter ExplainFilter) (IncidentBundle, error) {
 			}
 			return IncidentBundle{}, loadErr
 		}
-		return buildIncidentBundle(filter, plan, eventsFromSegment(segment), eventsFromSegment(segment), false, false, len(segment.Events), 0), nil
+		return buildIncidentBundle(filter, plan, eventsFromSegment(segment), eventsFromSegment(segment), false, false, len(segment.Events), 0, preStats), nil
 	}
-	return buildIncidentBundle(filter, plan, serviceEvents, traceEvents, true, bytesRead == 0, recordsRead, bytesRead), nil
+	return buildIncidentBundle(filter, plan, serviceEvents, traceEvents, true, bytesRead == 0, recordsRead, bytesRead, preStats), nil
+}
+
+// opBaseline accumulates pre-incident exclusive latency per service:operation;
+// the degradation ranking contrasts in-window behavior against it.
+type opBaseline struct {
+	SumExclusiveMS float64
+	Count          int
+}
+
+// preWindowExclusiveStats aggregates exclusive latency per operation from
+// incident anchors recorded before beforeNS. Anchors already carry
+// precomputed self time, so the baseline stays index-only.
+func (e *Engine) preWindowExclusiveStats(beforeNS int64) (map[string]opBaseline, error) {
+	plan, err := e.Plan(QueryFilter{Kind: QueryAll, EndNS: beforeNS - 1})
+	if err != nil {
+		return nil, err
+	}
+	stats := map[string]opBaseline{}
+	for _, entry := range plan.Selected {
+		index, err := ReadBestIncidentIndex(filepath.Join(e.Root, entry.Path))
+		if err != nil {
+			return nil, err
+		}
+		for service, anchors := range index.ServiceSpans {
+			for _, anchor := range anchors {
+				if anchor.TsStartNS >= beforeNS {
+					continue
+				}
+				key := service + ":" + anchor.OperationName
+				item := stats[key]
+				item.SumExclusiveMS += anchor.ExclusiveLatencyMS
+				item.Count++
+				stats[key] = item
+			}
+		}
+	}
+	return stats, nil
 }
 
 func (e *Engine) explainPartialEvents(plan QueryPlan, filter ExplainFilter) ([]EventAtom, []EventAtom, int, int64, error) {
@@ -219,7 +270,7 @@ func (e *Engine) readTraceEventsForIDs(plan QueryPlan, traceIDs map[string]bool)
 	return traceEvents, len(traceEvents), bytesRead, nil
 }
 
-func buildIncidentBundle(filter ExplainFilter, plan QueryPlan, serviceEvents, traceEvents []EventAtom, partial bool, indexOnly bool, recordsRead int, bytesRead int64) IncidentBundle {
+func buildIncidentBundle(filter ExplainFilter, plan QueryPlan, serviceEvents, traceEvents []EventAtom, partial bool, indexOnly bool, recordsRead int, bytesRead int64, preStats map[string]opBaseline) IncidentBundle {
 	if len(traceEvents) == 0 {
 		traceEvents = serviceEvents
 	}
@@ -249,7 +300,7 @@ func buildIncidentBundle(filter ExplainFilter, plan QueryPlan, serviceEvents, tr
 		SlowTraces:       buildSlowTraces(slowSpans, traceEvents),
 		RelatedLogs:      relatedLogs(traceEvents, traceIDs, filter.Limit*3),
 		MetricSignals:    metricSignals(serviceEvents, filter, filter.Limit),
-		CandidateCauses:  candidateCauses(traceEvents, traceIDs, filter.Limit, filter.Ranking),
+		CandidateCauses:  candidateCauses(traceEvents, traceIDs, filter.Limit, filter.Ranking, preStats),
 		RecordsInspected: len(serviceEvents) + len(traceEvents),
 		Partial:          partial,
 		IndexOnly:        indexOnly,
@@ -384,7 +435,7 @@ func metricSignals(events []EventAtom, filter ExplainFilter, limit int) []Metric
 	return out
 }
 
-func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ranking string) []CandidateCause {
+func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ranking string, preStats map[string]opBaseline) []CandidateCause {
 	childLatency := map[string]float64{}
 	for _, event := range events {
 		if event.SignalKind != SignalSpan || !traceIDs[event.TraceID] || event.ParentSpanID == "" {
@@ -432,12 +483,25 @@ func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ra
 		}
 		out = append(out, item.CandidateCause)
 	}
-	score := func(c CandidateCause) float64 {
-		avg := c.ExclusiveAvgLatencyMS
-		if ranking == "inclusive" {
-			avg = c.AvgLatencyMS
+	if ranking == "degradation" {
+		for i := range out {
+			pre := 1.0
+			if base, ok := preStats[out[i].Key]; ok && base.Count > 0 {
+				pre = max(base.SumExclusiveMS/float64(base.Count), 1.0)
+			}
+			errRate := float64(out[i].ErrorCount) / float64(max(1, out[i].Count))
+			out[i].DegradationRatio = round4(out[i].ExclusiveAvgLatencyMS / pre * (1 + errRate))
 		}
-		return avg * float64(max(1, c.Count+c.ErrorCount))
+	}
+	score := func(c CandidateCause) float64 {
+		switch ranking {
+		case "inclusive":
+			return c.AvgLatencyMS * float64(max(1, c.Count+c.ErrorCount))
+		case "degradation":
+			return c.DegradationRatio
+		default:
+			return c.ExclusiveAvgLatencyMS * float64(max(1, c.Count+c.ErrorCount))
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		leftScore := score(out[i])

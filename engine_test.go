@@ -363,3 +363,65 @@ func TestEngineIngestWritesOnlyLeanArtifacts(t *testing.T) {
 		}
 	}
 }
+
+func TestDegradationRankingPrefersChangedOperation(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+
+	injectNS := baseTS + 600_000_000_000 // fault at +10min
+	mkTrace := func(i int, start int64, stableMS, suspectMS int64) []EventAtom {
+		traceID := StableID("deg-trace", start, i)
+		rootID := StableID("deg-root", start, i)
+		rootEnd := start + (stableMS+suspectMS+20)*1_000_000
+		stableEnd := start + stableMS*1_000_000
+		suspectStart := start + stableMS*1_000_000
+		suspectEnd := suspectStart + suspectMS*1_000_000
+		return []EventAtom{
+			{EventID: StableID("deg-root-span", start, i), TsStartNS: start, TsEndNS: &rootEnd,
+				SignalKind: SignalSpan, ServiceName: "entry", TraceID: traceID, SpanID: rootID,
+				OperationName: "GET /api", StatusCode: "ok"},
+			{EventID: StableID("deg-stable-span", start, i), TsStartNS: start + 1000, TsEndNS: &stableEnd,
+				SignalKind: SignalSpan, ServiceName: "warehouse", TraceID: traceID, SpanID: StableID("deg-stable", start, i),
+				ParentSpanID: rootID, OperationName: "SELECT inventory", StatusCode: "ok"},
+			{EventID: StableID("deg-suspect-span", start, i), TsStartNS: suspectStart, TsEndNS: &suspectEnd,
+				SignalKind: SignalSpan, ServiceName: "pricing", TraceID: traceID, SpanID: StableID("deg-suspect", start, i),
+				ParentSpanID: rootID, OperationName: "POST /quote", StatusCode: "ok"},
+		}
+	}
+
+	var pre, post []EventAtom
+	for i := range 20 {
+		// before the fault: warehouse chronically slow (300ms), pricing fast (10ms)
+		pre = append(pre, mkTrace(i, baseTS+int64(i)*1_000_000_000, 300, 10)...)
+		// after the fault: warehouse unchanged, pricing degraded to 200ms
+		post = append(post, mkTrace(i, injectNS+int64(i)*1_000_000_000, 300, 200)...)
+	}
+	if _, err := engine.IngestEvents("deg-pre", pre, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest pre: %v", err)
+	}
+	if _, err := engine.IngestEvents("deg-post", post, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest post: %v", err)
+	}
+
+	absolute, err := engine.Explain(ExplainFilter{Service: "entry", StartNS: injectNS, Limit: 5})
+	if err != nil {
+		t.Fatalf("explain exclusive: %v", err)
+	}
+	if absolute.CandidateCauses[0].Service != "warehouse" {
+		t.Fatalf("sanity: absolute self time favors the chronically slow op, got %+v", absolute.CandidateCauses)
+	}
+
+	contrast, err := engine.Explain(ExplainFilter{Service: "entry", StartNS: injectNS, Limit: 5, Ranking: "degradation"})
+	if err != nil {
+		t.Fatalf("explain degradation: %v", err)
+	}
+	top := contrast.CandidateCauses[0]
+	if top.Service != "pricing" {
+		t.Fatalf("degradation ranking must surface the changed operation, got %+v", contrast.CandidateCauses)
+	}
+	if top.DegradationRatio < 5 {
+		t.Fatalf("pricing degraded ~20x, ratio too low: %+v", top)
+	}
+}

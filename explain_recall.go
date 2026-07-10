@@ -37,7 +37,7 @@ func (e *Engine) ExplainRecall(filter ExplainFilter) (ExplainRecallReport, error
 		return ExplainRecallReport{}, err
 	}
 	fullEvents := eventsFromSegment(segment)
-	full := buildIncidentBundle(filter, plan, fullEvents, fullEvents, false, false, len(fullEvents), 0)
+	full := buildIncidentBundle(filter, plan, fullEvents, fullEvents, false, false, len(fullEvents), 0, nil)
 	return ExplainRecallReport{
 		Filter:               filter,
 		SlowTraceRecall:      recallStrings(slowTraceIDs(indexed.SlowTraces), slowTraceIDs(full.SlowTraces)),
