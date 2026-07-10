@@ -8,9 +8,9 @@ ARTIFACT_DIR="${ARTIFACT_DIR:-/tmp/fathom-coral-gate}"
 STORE_DIR="${STORE_DIR:-/tmp/fathom-coral-gate-store}"
 
 FATHOM_ADDR="${FATHOM_ADDR:-127.0.0.1:8099}"
-TRACE_ADDR="${TRACE_ADDR:-127.0.0.1:14318}"
-METRIC_ADDR="${METRIC_ADDR:-127.0.0.1:14320}"
-LOG_ADDR="${LOG_ADDR:-127.0.0.1:14322}"
+# Coral serves every signal on one OTLP HTTP ingress (contract §2).
+CORAL_ADDR="${CORAL_ADDR:-127.0.0.1:14318}"
+CORAL_OBS_ADDR="${CORAL_OBS_ADDR:-127.0.0.1:14888}"
 
 TRACE_COUNT="${TRACE_COUNT:-2000}"
 SPANS_PER_TRACE="${SPANS_PER_TRACE:-8}"
@@ -31,23 +31,23 @@ pipeline:
 
 receivers:
   otlp_http:
-    endpoint: "$TRACE_ADDR"
+    endpoint: "$CORAL_ADDR"
 
 exporters:
-  - type: cros
-    endpoint: "http://$FATHOM_ADDR"
+  - type: fathom
+    endpoint: "http://$FATHOM_ADDR/v1/traces"
     timeout: 10s
     retry:
       max_attempts: 3
       initial_backoff: 50ms
       max_backoff: 500ms
 
+metrics:
+  endpoint: "$CORAL_OBS_ADDR"
+
 metric_pipeline:
-  receivers:
-    otlp_http:
-      endpoint: "$METRIC_ADDR"
   exporters:
-    - type: cros
+    - type: fathom
       endpoint: "http://$FATHOM_ADDR"
       timeout: 10s
       retry:
@@ -56,11 +56,8 @@ metric_pipeline:
         max_backoff: 500ms
 
 log_pipeline:
-  receivers:
-    otlp_http:
-      endpoint: "$LOG_ADDR"
   exporters:
-    - type: cros
+    - type: fathom
       endpoint: "http://$FATHOM_ADDR"
       timeout: 10s
       retry:
@@ -93,15 +90,15 @@ curl -fsS "http://$FATHOM_ADDR/healthz" >/dev/null
 CORAL_PID=$!
 
 for _ in $(seq 1 100); do
-  if curl -fsS "http://$TRACE_ADDR/healthz" >/dev/null 2>&1; then break; fi
+  if curl -fsS "http://$CORAL_ADDR/healthz" >/dev/null 2>&1; then break; fi
   sleep 0.1
 done
-curl -fsS "http://$TRACE_ADDR/healthz" >/dev/null
+curl -fsS "http://$CORAL_ADDR/healthz" >/dev/null
 
 (cd "$FATHOM_DIR" && "$GO_BIN" run ./cmd/coral-replay \
-  -traces "http://$TRACE_ADDR/v1/traces" \
-  -metrics "http://$METRIC_ADDR/v1/metrics" \
-  -logs "http://$LOG_ADDR/v1/logs" \
+  -traces "http://$CORAL_ADDR/v1/traces" \
+  -metrics "http://$CORAL_ADDR/v1/metrics" \
+  -logs "http://$CORAL_ADDR/v1/logs" \
   -trace-count "$TRACE_COUNT" \
   -spans-per-trace "$SPANS_PER_TRACE" \
   -batch-size "$BATCH_SIZE" \

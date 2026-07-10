@@ -55,8 +55,8 @@ type traceCase struct {
 
 func main() {
 	traceEndpoint := flag.String("traces", "http://127.0.0.1:14318/v1/traces", "Coral OTLP HTTP trace endpoint")
-	metricEndpoint := flag.String("metrics", "http://127.0.0.1:14320/v1/metrics", "Coral OTLP HTTP metric endpoint")
-	logEndpoint := flag.String("logs", "http://127.0.0.1:14322/v1/logs", "Coral OTLP HTTP log endpoint")
+	metricEndpoint := flag.String("metrics", "http://127.0.0.1:14318/v1/metrics", "Coral OTLP HTTP metric endpoint")
+	logEndpoint := flag.String("logs", "http://127.0.0.1:14318/v1/logs", "Coral OTLP HTTP log endpoint")
 	traces := flag.Int("trace-count", 2000, "number of traces to replay")
 	spansPerTrace := flag.Int("spans-per-trace", 8, "spans per trace")
 	batchSize := flag.Int("batch-size", 100, "traces per OTLP batch")
