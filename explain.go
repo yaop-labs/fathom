@@ -12,6 +12,10 @@ type ExplainFilter struct {
 	StartNS    int64  `json:"start_ns,omitempty"`
 	EndNS      int64  `json:"end_ns,omitempty"`
 	Limit      int    `json:"limit,omitempty"`
+	// Ranking picks the candidate-cause order: "exclusive" (default) ranks by
+	// self time so root spans stop absorbing child latency; "inclusive" keeps
+	// the legacy total-latency order.
+	Ranking string `json:"ranking,omitempty"`
 }
 
 type IncidentBundle struct {
@@ -64,7 +68,10 @@ type CandidateCause struct {
 	OperationName string  `json:"operation_name,omitempty"`
 	Count         int     `json:"count"`
 	AvgLatencyMS  float64 `json:"avg_latency_ms,omitempty"`
-	ErrorCount    int     `json:"error_count,omitempty"`
+	// ExclusiveAvgLatencyMS averages span self time (latency minus direct
+	// children), the default ranking signal.
+	ExclusiveAvgLatencyMS float64 `json:"exclusive_avg_latency_ms,omitempty"`
+	ErrorCount            int     `json:"error_count,omitempty"`
 }
 
 func (e *Engine) Explain(filter ExplainFilter) (IncidentBundle, error) {
@@ -242,7 +249,7 @@ func buildIncidentBundle(filter ExplainFilter, plan QueryPlan, serviceEvents, tr
 		SlowTraces:       buildSlowTraces(slowSpans, traceEvents),
 		RelatedLogs:      relatedLogs(traceEvents, traceIDs, filter.Limit*3),
 		MetricSignals:    metricSignals(serviceEvents, filter, filter.Limit),
-		CandidateCauses:  candidateCauses(traceEvents, traceIDs, filter.Limit),
+		CandidateCauses:  candidateCauses(traceEvents, traceIDs, filter.Limit, filter.Ranking),
 		RecordsInspected: len(serviceEvents) + len(traceEvents),
 		Partial:          partial,
 		IndexOnly:        indexOnly,
@@ -377,10 +384,21 @@ func metricSignals(events []EventAtom, filter ExplainFilter, limit int) []Metric
 	return out
 }
 
-func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int) []CandidateCause {
+func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ranking string) []CandidateCause {
+	childLatency := map[string]float64{}
+	for _, event := range events {
+		if event.SignalKind != SignalSpan || !traceIDs[event.TraceID] || event.ParentSpanID == "" {
+			continue
+		}
+		if latency, ok := eventLatencyMS(event); ok {
+			childLatency[spanLatencyKey(event.TraceID, event.ParentSpanID)] += latency
+		}
+	}
+
 	type agg struct {
 		CandidateCause
-		totalLatency float64
+		totalLatency   float64
+		totalExclusive float64
 	}
 	byKey := map[string]*agg{}
 	for _, event := range events {
@@ -403,18 +421,27 @@ func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int) []
 		}
 		if latency, ok := eventLatencyMS(event); ok {
 			item.totalLatency += latency
+			item.totalExclusive += exclusiveLatencyMS(event, latency, childLatency)
 		}
 	}
 	out := make([]CandidateCause, 0, len(byKey))
 	for _, item := range byKey {
 		if item.Count > 0 {
 			item.AvgLatencyMS = round4(item.totalLatency / float64(item.Count))
+			item.ExclusiveAvgLatencyMS = round4(item.totalExclusive / float64(item.Count))
 		}
 		out = append(out, item.CandidateCause)
 	}
+	score := func(c CandidateCause) float64 {
+		avg := c.ExclusiveAvgLatencyMS
+		if ranking == "inclusive" {
+			avg = c.AvgLatencyMS
+		}
+		return avg * float64(max(1, c.Count+c.ErrorCount))
+	}
 	sort.Slice(out, func(i, j int) bool {
-		leftScore := out[i].AvgLatencyMS * float64(max(1, out[i].Count+out[i].ErrorCount))
-		rightScore := out[j].AvgLatencyMS * float64(max(1, out[j].Count+out[j].ErrorCount))
+		leftScore := score(out[i])
+		rightScore := score(out[j])
 		if leftScore == rightScore {
 			return out[i].Key < out[j].Key
 		}
@@ -424,6 +451,16 @@ func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int) []
 		return out[:limit]
 	}
 	return out
+}
+
+// exclusiveLatencyMS resolves a span's self time. Events materialized from
+// incident anchors carry it precomputed in exclusive_latency_ms; events read
+// from segments derive it from their direct children within the selection.
+func exclusiveLatencyMS(event EventAtom, latency float64, childLatency map[string]float64) float64 {
+	if precomputed, ok := floatAttr(event.Attrs, "exclusive_latency_ms"); ok {
+		return precomputed
+	}
+	return max(0, latency-childLatency[spanLatencyKey(event.TraceID, event.SpanID)])
 }
 
 func explainEvidence(bundle IncidentBundle) []string {
@@ -520,7 +557,10 @@ func slowestIncidentAnchors(anchors []IncidentSpanAnchor, limit int) []IncidentS
 func eventsFromIncidentAnchors(anchors []IncidentSpanAnchor) []EventAtom {
 	events := make([]EventAtom, 0, len(anchors))
 	for _, anchor := range anchors {
-		attrs := map[string]any{"latency_ms": anchor.LatencyMS}
+		attrs := map[string]any{
+			"latency_ms":           anchor.LatencyMS,
+			"exclusive_latency_ms": anchor.ExclusiveLatencyMS,
+		}
 		events = append(events, EventAtom{
 			EventID:       anchor.EventID,
 			TsStartNS:     anchor.TsStartNS,

@@ -23,8 +23,12 @@ type IncidentSpanAnchor struct {
 	OperationName string  `json:"operation_name"`
 	TsStartNS     int64   `json:"ts_start_ns"`
 	LatencyMS     float64 `json:"latency_ms"`
-	StatusCode    string  `json:"status_code,omitempty"`
-	IsError       bool    `json:"is_error,omitempty"`
+	// ExclusiveLatencyMS is the span's self time: latency minus the summed
+	// latency of its direct children. Precomputed at index build so the
+	// index-only explain path can rank causes without reading events.
+	ExclusiveLatencyMS float64 `json:"exclusive_latency_ms,omitempty"`
+	StatusCode         string  `json:"status_code,omitempty"`
+	IsError            bool    `json:"is_error,omitempty"`
 }
 
 type IncidentLogAnchor struct {
@@ -39,11 +43,12 @@ type IncidentLogAnchor struct {
 
 func BuildIncidentIndex(segment Segment) IncidentIndex {
 	index := IncidentIndex{
-		FormatVersion: "cros-incident-index-v0",
+		FormatVersion: "cros-incident-index-v1",
 		SegmentID:     segment.SegmentID,
 		ServiceSpans:  map[string][]IncidentSpanAnchor{},
 		TraceSpans:    map[string][]IncidentSpanAnchor{},
 	}
+	childLatency := childLatencyBySpan(segment)
 	for ordinal, retained := range segment.Events {
 		event := retained.Event
 		switch event.SignalKind {
@@ -53,15 +58,16 @@ func BuildIncidentIndex(segment Segment) IncidentIndex {
 				continue
 			}
 			anchor := IncidentSpanAnchor{
-				Ordinal:       ordinal,
-				EventID:       event.EventID,
-				TraceID:       event.TraceID,
-				Service:       event.ServiceName,
-				OperationName: event.OperationName,
-				TsStartNS:     event.TsStartNS,
-				LatencyMS:     round4(latency),
-				StatusCode:    event.StatusCode,
-				IsError:       event.StatusCode == "error",
+				Ordinal:            ordinal,
+				EventID:            event.EventID,
+				TraceID:            event.TraceID,
+				Service:            event.ServiceName,
+				OperationName:      event.OperationName,
+				TsStartNS:          event.TsStartNS,
+				LatencyMS:          round4(latency),
+				ExclusiveLatencyMS: round4(max(0, latency-childLatency[spanLatencyKey(event.TraceID, event.SpanID)])),
+				StatusCode:         event.StatusCode,
+				IsError:            event.StatusCode == "error",
 			}
 			index.ServiceSpans[event.ServiceName] = append(index.ServiceSpans[event.ServiceName], anchor)
 			if event.TraceID != "" {
@@ -115,6 +121,26 @@ func BuildIncidentIndex(segment Segment) IncidentIndex {
 		return left.TsStartNS < right.TsStartNS
 	})
 	return index
+}
+
+// childLatencyBySpan sums direct-children latency per (trace, span), the
+// subtrahend of a span's self time.
+func childLatencyBySpan(segment Segment) map[string]float64 {
+	out := map[string]float64{}
+	for _, retained := range segment.Events {
+		event := retained.Event
+		if event.SignalKind != SignalSpan || event.ParentSpanID == "" || event.TraceID == "" {
+			continue
+		}
+		if latency, ok := eventLatencyMS(event); ok {
+			out[spanLatencyKey(event.TraceID, event.ParentSpanID)] += latency
+		}
+	}
+	return out
+}
+
+func spanLatencyKey(traceID, spanID string) string {
+	return traceID + "\x1f" + spanID
 }
 
 func WriteIncidentIndex(index IncidentIndex, dir string) error {

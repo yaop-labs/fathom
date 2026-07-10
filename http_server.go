@@ -211,6 +211,7 @@ func explainFilterFromRequest(r *http.Request) ExplainFilter {
 		StartNS:    parseInt64Query(query.Get("start_ns")),
 		EndNS:      parseInt64Query(query.Get("end_ns")),
 		Limit:      int(parseInt64Default(query.Get("limit"), 5)),
+		Ranking:    query.Get("ranking"),
 	}
 }
 

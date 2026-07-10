@@ -37,6 +37,7 @@ func main() {
 	traceID := flag.String("trace-id", "", "store query trace id filter")
 	service := flag.String("service", "", "store query service filter")
 	metric := flag.String("metric", "", "metric name filter for -explain (empty matches all metrics)")
+	ranking := flag.String("ranking", "", "candidate ranking for -explain: exclusive (default) or inclusive")
 	limit := flag.Int("limit", 5, "result limit for -explain")
 	errorsOnly := flag.Bool("errors-only", false, "store query only segments with errors")
 	startNS := flag.Int64("start-ns", 0, "store query inclusive start timestamp in unix nanos")
@@ -80,7 +81,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "-explain requires -store")
 			os.Exit(2)
 		}
-		printExplain(*store, fathom.ExplainFilter{Service: *service, MetricName: *metric, StartNS: *startNS, EndNS: *endNS, Limit: *limit})
+		printExplain(*store, fathom.ExplainFilter{Service: *service, MetricName: *metric, StartNS: *startNS, EndNS: *endNS, Limit: *limit, Ranking: *ranking})
 		return
 	}
 	if *explainRecall {
@@ -88,7 +89,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "-explain-recall requires -store")
 			os.Exit(2)
 		}
-		printExplainRecall(*store, fathom.ExplainFilter{Service: *service, MetricName: *metric, StartNS: *startNS, EndNS: *endNS, Limit: *limit})
+		printExplainRecall(*store, fathom.ExplainFilter{Service: *service, MetricName: *metric, StartNS: *startNS, EndNS: *endNS, Limit: *limit, Ranking: *ranking})
 		return
 	}
 	if *readiness {
@@ -96,7 +97,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "-readiness requires -store")
 			os.Exit(2)
 		}
-		printReadiness(*store, fathom.ExplainFilter{Service: *service, MetricName: *metric, StartNS: *startNS, EndNS: *endNS, Limit: *limit})
+		printReadiness(*store, fathom.ExplainFilter{Service: *service, MetricName: *metric, StartNS: *startNS, EndNS: *endNS, Limit: *limit, Ranking: *ranking})
 		return
 	}
 	if *logGate {

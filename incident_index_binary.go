@@ -9,7 +9,9 @@ import (
 	"sort"
 )
 
-const incidentIndexMagic = "CROS0INC"
+// Bumped from CROS0INC when anchors gained exclusive latency; the store is
+// derived, so old segments are re-ingested rather than migrated.
+const incidentIndexMagic = "CROS1INC"
 
 func WriteIncidentIndexBinary(index IncidentIndex, dir string) error {
 	file, err := os.Create(filepath.Join(dir, "incident_index.bin"))
@@ -189,6 +191,9 @@ func writeIncidentSpanAnchor(w *bufio.Writer, anchor IncidentSpanAnchor) error {
 	if err := writeF64(w, anchor.LatencyMS); err != nil {
 		return err
 	}
+	if err := writeF64(w, anchor.ExclusiveLatencyMS); err != nil {
+		return err
+	}
 	return writeBool(w, anchor.IsError)
 }
 
@@ -225,20 +230,25 @@ func readIncidentSpanAnchor(r *bufio.Reader) (IncidentSpanAnchor, error) {
 	if err != nil {
 		return IncidentSpanAnchor{}, err
 	}
+	exclusive, err := readF64(r)
+	if err != nil {
+		return IncidentSpanAnchor{}, err
+	}
 	isError, err := readBool(r)
 	if err != nil {
 		return IncidentSpanAnchor{}, err
 	}
 	return IncidentSpanAnchor{
-		Ordinal:       int(ordinal),
-		EventID:       eventID,
-		TraceID:       traceID,
-		Service:       service,
-		OperationName: operation,
-		TsStartNS:     ts,
-		LatencyMS:     latency,
-		StatusCode:    status,
-		IsError:       isError,
+		Ordinal:            int(ordinal),
+		EventID:            eventID,
+		TraceID:            traceID,
+		Service:            service,
+		OperationName:      operation,
+		TsStartNS:          ts,
+		LatencyMS:          latency,
+		ExclusiveLatencyMS: exclusive,
+		StatusCode:         status,
+		IsError:            isError,
 	}, nil
 }
 

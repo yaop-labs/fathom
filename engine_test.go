@@ -290,3 +290,52 @@ func TestUnseenServiceIsLearnedFromStore(t *testing.T) {
 		t.Fatalf("beta is new to the store, expected unseen_service, got %q", reasons["beta"])
 	}
 }
+
+func TestExclusiveRankingBlamesChildNotRoot(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+
+	var events []EventAtom
+	for i := range 3 {
+		traceID := StableID("excl-trace", i)
+		rootID := StableID("excl-root", i)
+		childID := StableID("excl-child", i)
+		rootEnd := baseTS + int64(i)*10_000_000 + 500_000_000
+		childStart := baseTS + int64(i)*10_000_000 + 5_000_000
+		childEnd := childStart + 480_000_000
+		rootStart := baseTS + int64(i)*10_000_000
+		events = append(events,
+			EventAtom{
+				EventID: StableID("excl-root-span", i), TsStartNS: rootStart, TsEndNS: &rootEnd,
+				SignalKind: SignalSpan, ServiceName: "frontend", TraceID: traceID, SpanID: rootID,
+				OperationName: "GET /", StatusCode: "ok",
+			},
+			EventAtom{
+				EventID: StableID("excl-child-span", i), TsStartNS: childStart, TsEndNS: &childEnd,
+				SignalKind: SignalSpan, ServiceName: "backend", TraceID: traceID, SpanID: childID,
+				ParentSpanID: rootID, OperationName: "SELECT orders", StatusCode: "ok",
+			},
+		)
+	}
+	if _, err := engine.IngestEvents("excl-seg", events, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	exclusive, err := engine.Explain(ExplainFilter{Service: "frontend", Limit: 5})
+	if err != nil {
+		t.Fatalf("explain exclusive: %v", err)
+	}
+	if len(exclusive.CandidateCauses) == 0 || exclusive.CandidateCauses[0].Service != "backend" {
+		t.Fatalf("exclusive ranking must blame the child span's service, got %+v", exclusive.CandidateCauses)
+	}
+
+	inclusive, err := engine.Explain(ExplainFilter{Service: "frontend", Limit: 5, Ranking: "inclusive"})
+	if err != nil {
+		t.Fatalf("explain inclusive: %v", err)
+	}
+	if len(inclusive.CandidateCauses) == 0 || inclusive.CandidateCauses[0].Service != "frontend" {
+		t.Fatalf("inclusive ranking keeps the legacy root-first order, got %+v", inclusive.CandidateCauses)
+	}
+}
