@@ -87,7 +87,7 @@ func P99LatencyByService(segment Segment) map[string]float64 {
 		if retained.Event.SignalKind != SignalSpan {
 			continue
 		}
-		latency, ok := floatAttr(retained.Event.Attrs, "latency_ms")
+		latency, ok := eventLatencyMS(retained.Event)
 		if ok {
 			latencies[retained.Event.ServiceName] = append(latencies[retained.Event.ServiceName], latency)
 		}

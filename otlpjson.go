@@ -131,7 +131,9 @@ func (doc otlpDocument) eventAtoms() ([]EventAtom, error) {
 					return nil, fmt.Errorf("span %s end: %w", span.SpanID, err)
 				}
 				attrs := mergeAttrs(resourceAttrs, attrsFromOTLP(span.Attributes))
-				attrs["latency_ms"] = float64(end-start) / 1_000_000
+				if end > start {
+					attrs["latency_ms"] = float64(end-start) / 1_000_000
+				}
 				events = append(events, EventAtom{
 					EventID:       StableID("otlp-span", span.TraceID, span.SpanID),
 					TsStartNS:     start,

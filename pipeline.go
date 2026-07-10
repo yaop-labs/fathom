@@ -63,7 +63,7 @@ func SyntheticEvents(count int, seed uint64) []EventAtom {
 				latency *= 4
 			}
 			tsStart := baseTS + int64(traceIX)*10_000_000 + int64(pos)*1_000_000
-			tsEnd := tsStart + int64(latency*1000)
+			tsEnd := tsStart + int64(latency*1_000_000)
 			operation := operations[service]
 			events = append(events, EventAtom{
 				EventID:       StableID("span", traceID, service, pos),
@@ -252,7 +252,7 @@ func ScoreEvent(event EventAtom, motifLookup map[string]string) (float64, string
 			reasons = append(reasons, "outside_known_motif")
 		}
 	}
-	if latency, ok := floatAttr(event.Attrs, "latency_ms"); ok {
+	if latency, ok := eventLatencyMS(event); ok {
 		score += min(2.0, math.Log1p(latency)/3.0)
 	}
 	if len(reasons) == 0 {
@@ -366,6 +366,16 @@ func knownService(service string) bool {
 	default:
 		return false
 	}
+}
+
+// eventLatencyMS returns span latency in milliseconds. Recorded timestamps
+// are the source of truth; the latency_ms attribute is a fallback for events
+// without a usable end timestamp (index anchors, legacy fixtures).
+func eventLatencyMS(event EventAtom) (float64, bool) {
+	if event.TsEndNS != nil && *event.TsEndNS > event.TsStartNS {
+		return float64(*event.TsEndNS-event.TsStartNS) / 1_000_000, true
+	}
+	return floatAttr(event.Attrs, "latency_ms")
 }
 
 func floatAttr(attrs map[string]any, key string) (float64, bool) {

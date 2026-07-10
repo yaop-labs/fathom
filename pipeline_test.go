@@ -314,3 +314,71 @@ func TestRunAblation(t *testing.T) {
 		t.Fatal("expected best logical-size run")
 	}
 }
+
+func TestEventLatencyPrefersTimestampsOverAttribute(t *testing.T) {
+	end := baseTS + 250_000_000
+	span := EventAtom{
+		EventID:    "lat-ts",
+		TsStartNS:  baseTS,
+		TsEndNS:    &end,
+		SignalKind: SignalSpan,
+		Attrs:      map[string]any{"latency_ms": 5.0},
+	}
+	latency, ok := eventLatencyMS(span)
+	if !ok || latency != 250 {
+		t.Fatalf("expected 250ms from timestamps, got %v ok=%v", latency, ok)
+	}
+
+	noEnd := EventAtom{EventID: "lat-attr", TsStartNS: baseTS, SignalKind: SignalSpan, Attrs: map[string]any{"latency_ms": 5.0}}
+	latency, ok = eventLatencyMS(noEnd)
+	if !ok || latency != 5 {
+		t.Fatalf("expected 5ms attribute fallback, got %v ok=%v", latency, ok)
+	}
+
+	bare := EventAtom{EventID: "lat-none", TsStartNS: baseTS, SignalKind: SignalSpan}
+	if _, ok := eventLatencyMS(bare); ok {
+		t.Fatal("expected no latency without timestamps or attribute")
+	}
+}
+
+func TestSpansWithoutLatencyAttributeAreVisibleToEngine(t *testing.T) {
+	end := baseTS + 180_000_000
+	events := []EventAtom{{
+		EventID:       "real-otlp-span",
+		TsStartNS:     baseTS,
+		TsEndNS:       &end,
+		SignalKind:    SignalSpan,
+		ServiceName:   "realsvc",
+		TraceID:       "trace-real",
+		SpanID:        "span-real",
+		OperationName: "GET /real",
+		StatusCode:    "ok",
+	}}
+	segment := EncodeSegmentWithOptions(events, "real-seg", DefaultEncodeOptions())
+
+	p99 := P99LatencyByService(segment)
+	if p99["realsvc"] != 180 {
+		t.Fatalf("expected p99 180ms from timestamps, got %+v", p99)
+	}
+	index := BuildIncidentIndex(segment)
+	if len(index.ServiceSpans["realsvc"]) != 1 {
+		t.Fatalf("expected incident anchor for span without latency attr, got %+v", index.ServiceSpans)
+	}
+	if index.ServiceSpans["realsvc"][0].LatencyMS != 180 {
+		t.Fatalf("expected anchor latency 180, got %+v", index.ServiceSpans["realsvc"][0])
+	}
+}
+
+func TestOTLPJSONSpanWithoutEndGetsNoLatency(t *testing.T) {
+	doc := []byte(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},"scopeSpans":[{"spans":[{"traceId":"t1","spanId":"s1","name":"op","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"","status":{}}]}]}]}`)
+	events, err := LoadOTLPJSONBytes(doc)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if latency, ok := floatAttr(events[0].Attrs, "latency_ms"); ok {
+		t.Fatalf("expected no latency_ms for span without end timestamp, got %v", latency)
+	}
+}

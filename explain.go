@@ -169,7 +169,7 @@ func (e *Engine) explainPartialEventsFromServiceOffsets(plan QueryPlan, filter E
 	serviceSpans := serviceSpansInWindow(serviceEvents, filter)
 	latencies := make([]float64, 0, len(serviceSpans))
 	for _, event := range serviceSpans {
-		if latency, ok := floatAttr(event.Attrs, "latency_ms"); ok {
+		if latency, ok := eventLatencyMS(event); ok {
 			latencies = append(latencies, latency)
 		}
 	}
@@ -222,7 +222,7 @@ func buildIncidentBundle(filter ExplainFilter, plan QueryPlan, serviceEvents, tr
 	serviceSpans := serviceSpansInWindow(serviceEvents, filter)
 	latencies := make([]float64, 0, len(serviceSpans))
 	for _, event := range serviceSpans {
-		if latency, ok := floatAttr(event.Attrs, "latency_ms"); ok {
+		if latency, ok := eventLatencyMS(event); ok {
 			latencies = append(latencies, latency)
 		}
 	}
@@ -268,7 +268,7 @@ func serviceSpansInWindow(events []EventAtom, filter ExplainFilter) []EventAtom 
 		if !eventInWindow(event, filter.StartNS, filter.EndNS) {
 			continue
 		}
-		if _, ok := floatAttr(event.Attrs, "latency_ms"); ok {
+		if _, ok := eventLatencyMS(event); ok {
 			out = append(out, event)
 		}
 	}
@@ -278,8 +278,8 @@ func serviceSpansInWindow(events []EventAtom, filter ExplainFilter) []EventAtom 
 func slowestSpans(events []EventAtom, limit int, threshold float64) []EventAtom {
 	out := append([]EventAtom(nil), events...)
 	sort.Slice(out, func(i, j int) bool {
-		left, _ := floatAttr(out[i].Attrs, "latency_ms")
-		right, _ := floatAttr(out[j].Attrs, "latency_ms")
+		left, _ := eventLatencyMS(out[i])
+		right, _ := eventLatencyMS(out[j])
 		if left == right {
 			return out[i].EventID < out[j].EventID
 		}
@@ -287,7 +287,7 @@ func slowestSpans(events []EventAtom, limit int, threshold float64) []EventAtom 
 	})
 	var filtered []EventAtom
 	for _, event := range out {
-		latency, _ := floatAttr(event.Attrs, "latency_ms")
+		latency, _ := eventLatencyMS(event)
 		if threshold == 0 || latency >= threshold || len(filtered) == 0 {
 			filtered = append(filtered, event)
 		}
@@ -302,7 +302,7 @@ func buildSlowTraces(spans []EventAtom, events []EventAtom) []SlowTrace {
 	byTrace := eventsByTrace(events)
 	out := make([]SlowTrace, 0, len(spans))
 	for _, span := range spans {
-		latency, _ := floatAttr(span.Attrs, "latency_ms")
+		latency, _ := eventLatencyMS(span)
 		out = append(out, SlowTrace{
 			TraceID:       span.TraceID,
 			Service:       span.ServiceName,
@@ -404,7 +404,7 @@ func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int) []
 		if event.StatusCode == "error" {
 			item.ErrorCount++
 		}
-		if latency, ok := floatAttr(event.Attrs, "latency_ms"); ok {
+		if latency, ok := eventLatencyMS(event); ok {
 			item.totalLatency += latency
 		}
 	}

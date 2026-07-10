@@ -48,7 +48,7 @@ func BuildIncidentIndex(segment Segment) IncidentIndex {
 		event := retained.Event
 		switch event.SignalKind {
 		case SignalSpan:
-			latency, ok := floatAttr(event.Attrs, "latency_ms")
+			latency, ok := eventLatencyMS(event)
 			if !ok || event.ServiceName == "" {
 				continue
 			}
