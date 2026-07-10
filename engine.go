@@ -95,7 +95,7 @@ func (e *Engine) IngestSegment(segment Segment) (CatalogEntry, error) {
 	}
 	relPath := filepath.Join("segments", segment.SegmentID)
 	absPath := filepath.Join(e.Root, relPath)
-	if err := WriteSegment(segment, absPath); err != nil {
+	if err := WriteSegmentLean(segment, absPath); err != nil {
 		return CatalogEntry{}, err
 	}
 	index := BuildSegmentIndex(segment)

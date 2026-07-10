@@ -6,6 +6,27 @@ import (
 	"path/filepath"
 )
 
+// WriteSegmentLean writes only the artifacts the engine reads back: the
+// compact segment plus its binary indexes. This is the serving ingest path;
+// WriteSegment additionally emits JSON twins, Parquet and verification
+// reports for research runs.
+func WriteSegmentLean(segment Segment, outDir string) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	compactIndex, err := WriteCompactCROSWithIndex(segment, filepath.Join(outDir, "compact_cros.bin"))
+	if err != nil {
+		return err
+	}
+	if err := WriteCompactFileIndexBinary(compactIndex, outDir); err != nil {
+		return err
+	}
+	if err := WriteSegmentIndexBinary(BuildSegmentIndex(segment), outDir); err != nil {
+		return err
+	}
+	return WriteIncidentIndexBinary(BuildIncidentIndex(segment), outDir)
+}
+
 func WriteSegment(segment Segment, outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err

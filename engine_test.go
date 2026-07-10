@@ -1,6 +1,8 @@
 package fathom
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -337,5 +339,27 @@ func TestExclusiveRankingBlamesChildNotRoot(t *testing.T) {
 	}
 	if len(inclusive.CandidateCauses) == 0 || inclusive.CandidateCauses[0].Service != "frontend" {
 		t.Fatalf("inclusive ranking keeps the legacy root-first order, got %+v", inclusive.CandidateCauses)
+	}
+}
+
+func TestEngineIngestWritesOnlyLeanArtifacts(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	entry, err := engine.IngestEvents("lean-seg", SyntheticEvents(60, 42), DefaultEncodeOptions())
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	dir := filepath.Join(engine.Root, entry.Path)
+	for _, required := range []string{"compact_cros.bin", "compact_file_index.bin", "segment_index.bin", "incident_index.bin"} {
+		if _, err := os.Stat(filepath.Join(dir, required)); err != nil {
+			t.Fatalf("missing hot-path artifact %s: %v", required, err)
+		}
+	}
+	for _, research := range []string{"flat_events.parquet", "event_atoms.json", "experiment_report.md", "query_parity.json"} {
+		if _, err := os.Stat(filepath.Join(dir, research)); err == nil {
+			t.Fatalf("research artifact %s must not be written by serving ingest", research)
+		}
 	}
 }
