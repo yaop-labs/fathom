@@ -1,3 +1,6 @@
+# If you prefer the allow list template instead of the deny list, see community template:
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+#
 # Binaries for programs and plugins
 *.exe
 *.exe~
@@ -14,6 +17,9 @@ coverage.*
 *.coverprofile
 profile.cov
 
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
 # Go workspace file
 go.work
 go.work.sum
@@ -29,3 +35,7 @@ go.work.sum
 
 # Design docs — kept in the internal knowledge vault, not in the public repo
 /docs/
+
+# Editor/IDE
+# .idea/
+# .vscode/
