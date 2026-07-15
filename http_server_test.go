@@ -58,6 +58,19 @@ func TestHTTPServerIngestsOTLPAndExplains(t *testing.T) {
 	}
 }
 
+func TestHTTPServerRejectsInvalidDegradationFilter(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/explain?service=checkout&ranking=degradation", nil)
+	NewHTTPHandler(engine).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("degradation without start_ns must return 400, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestHTTPServerIngestsEventAtoms(t *testing.T) {
 	engine, err := OpenEngine(t.TempDir())
 	if err != nil {

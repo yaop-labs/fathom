@@ -1,5 +1,7 @@
 package fathom
 
+import "path/filepath"
+
 type ExplainRecallReport struct {
 	Filter               ExplainFilter `json:"filter"`
 	SlowTraceRecall      float64       `json:"slow_trace_recall"`
@@ -13,7 +15,11 @@ type ExplainRecallReport struct {
 }
 
 func (e *Engine) ExplainRecall(filter ExplainFilter) (ExplainRecallReport, error) {
-	indexed, err := e.Explain(filter)
+	filter, preStats, err := e.prepareExplain(filter)
+	if err != nil {
+		return ExplainRecallReport{}, err
+	}
+	indexed, err := e.explainWithBaseline(filter, preStats)
 	if err != nil {
 		return ExplainRecallReport{}, err
 	}
@@ -22,9 +28,6 @@ func (e *Engine) ExplainRecall(filter ExplainFilter) (ExplainRecallReport, error
 	}
 	if filter.MetricName == "" {
 		filter.MetricName = indexed.MetricName
-	}
-	if filter.Limit <= 0 {
-		filter.Limit = len(indexed.SlowTraces)
 	}
 	queryFilter := QueryFilter{
 		Kind:    QueryAll,
@@ -37,7 +40,12 @@ func (e *Engine) ExplainRecall(filter ExplainFilter) (ExplainRecallReport, error
 		return ExplainRecallReport{}, err
 	}
 	fullEvents := eventsFromSegment(segment)
-	full := buildIncidentBundle(filter, plan, fullEvents, fullEvents, false, false, len(fullEvents), 0, nil)
+	traceEvents, err := e.fullTraceEvents(slowTraceIDSet(indexed.SlowTraces))
+	if err != nil {
+		return ExplainRecallReport{}, err
+	}
+	fullTraceEvents := mergeUniqueEvents(fullEvents, traceEvents)
+	full := buildIncidentBundle(filter, plan, fullEvents, fullTraceEvents, false, false, len(fullTraceEvents), 0, preStats)
 	return ExplainRecallReport{
 		Filter:               filter,
 		SlowTraceRecall:      recallStrings(slowTraceIDs(indexed.SlowTraces), slowTraceIDs(full.SlowTraces)),
@@ -46,9 +54,69 @@ func (e *Engine) ExplainRecall(filter ExplainFilter) (ExplainRecallReport, error
 		TopCandidateMatch:    topCandidateKey(indexed.CandidateCauses) == topCandidateKey(full.CandidateCauses),
 		IndexedRecordsRead:   indexed.RecordsRead,
 		IndexedBytesRead:     indexed.BytesRead,
-		FullRecordsRead:      len(fullEvents),
+		FullRecordsRead:      len(fullTraceEvents),
 		IndexedIndexOnly:     indexed.IndexOnly,
 	}, nil
+}
+
+func mergeUniqueEvents(groups ...[]EventAtom) []EventAtom {
+	seen := map[string]bool{}
+	var out []EventAtom
+	for _, events := range groups {
+		for _, event := range events {
+			key := event.EventID
+			if key == "" {
+				key = eventSpanKey(event)
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+func (e *Engine) fullTraceEvents(traceIDs map[string]bool) ([]EventAtom, error) {
+	if len(traceIDs) == 0 {
+		return nil, nil
+	}
+	catalog, err := e.LoadCatalog()
+	if err != nil {
+		return nil, err
+	}
+	var out []EventAtom
+	for _, entry := range catalog.Segments {
+		dir := filepath.Join(e.Root, entry.Path)
+		index, err := ReadBestSegmentIndex(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !containsAnySorted(index.TraceIDs, traceIDs) {
+			continue
+		}
+		segment, err := e.LoadSegment(entry)
+		if err != nil {
+			return nil, err
+		}
+		for _, retained := range segment.Events {
+			if traceIDs[retained.Event.TraceID] {
+				out = append(out, retained.Event)
+			}
+		}
+	}
+	return out, nil
+}
+
+func slowTraceIDSet(values []SlowTrace) map[string]bool {
+	out := map[string]bool{}
+	for _, value := range values {
+		if value.TraceID != "" {
+			out[value.TraceID] = true
+		}
+	}
+	return out
 }
 
 func slowTraceIDs(values []SlowTrace) []string {

@@ -426,3 +426,18 @@ func TestMetricSignalsFilterByExactName(t *testing.T) {
 		t.Fatalf("latency_p99 is a literal metric name, not a wildcard; got %+v", none)
 	}
 }
+
+func TestExclusiveLatencyUsesUnionOfOverlappingChildren(t *testing.T) {
+	rootEnd := baseTS + 100_000_000
+	childEnd := baseTS + 90_000_000
+	events := []EventAtom{
+		{EventID: "root", TsStartNS: baseTS, TsEndNS: &rootEnd, SignalKind: SignalSpan, TraceID: "trace", SpanID: "root"},
+		{EventID: "child-a", TsStartNS: baseTS + 10_000_000, TsEndNS: &childEnd, SignalKind: SignalSpan, TraceID: "trace", SpanID: "a", ParentSpanID: "root"},
+		{EventID: "child-b", TsStartNS: baseTS + 20_000_000, TsEndNS: &childEnd, SignalKind: SignalSpan, TraceID: "trace", SpanID: "b", ParentSpanID: "root"},
+	}
+
+	exclusive := exclusiveLatencyBySpan(events)
+	if got := exclusive[spanLatencyKey("trace", "root")]; got != 20 {
+		t.Fatalf("overlapping children cover 80ms, root self time = 20ms; got %v", got)
+	}
+}

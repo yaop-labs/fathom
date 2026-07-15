@@ -11,8 +11,9 @@ import (
 )
 
 type Engine struct {
-	Root string
-	mu   sync.Mutex
+	Root          string
+	mu            sync.Mutex
+	knownServices map[string]bool
 }
 
 type Catalog struct {
@@ -43,53 +44,60 @@ func OpenEngine(root string) (*Engine, error) {
 	if err := os.MkdirAll(filepath.Join(root, "segments"), 0o755); err != nil {
 		return nil, err
 	}
-	engine := &Engine{Root: root}
-	if _, err := engine.LoadCatalog(); err != nil {
+	engine := &Engine{Root: root, knownServices: map[string]bool{}}
+	catalog, err := engine.LoadCatalog()
+	if err != nil {
+		return nil, err
+	}
+	if err := engine.loadKnownServices(catalog); err != nil {
 		return nil, err
 	}
 	return engine, nil
 }
 
 func (e *Engine) IngestEvents(segmentID string, events []EventAtom, options EncodeOptions) (CatalogEntry, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	if segmentID == "" {
 		segmentID = StableID("segment", time.Now().UTC().UnixNano(), len(events))
 	}
 	if len(options.KnownServices) == 0 {
-		known, err := e.KnownServices()
-		if err != nil {
-			return CatalogEntry{}, err
-		}
-		options.KnownServices = known
+		options.KnownServices = sortedKeys(e.knownServices)
 	}
 	segment := EncodeSegmentWithOptions(events, segmentID, options)
-	return e.IngestSegment(segment)
+	return e.ingestSegmentLocked(segment)
 }
 
 // KnownServices returns the union of services observed by segments already in
 // the catalog, sorted. Scoring treats anything outside this set as unseen, so
 // the set must reflect the store state before the current batch.
 func (e *Engine) KnownServices() ([]string, error) {
-	catalog, err := e.LoadCatalog()
-	if err != nil {
-		return nil, err
-	}
-	services := map[string]bool{}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return sortedKeys(e.knownServices), nil
+}
+
+func (e *Engine) loadKnownServices(catalog Catalog) error {
 	for _, entry := range catalog.Segments {
 		index, err := ReadBestSegmentIndex(filepath.Join(e.Root, entry.Path))
 		if err != nil {
-			return nil, fmt.Errorf("read index %s: %w", entry.SegmentID, err)
+			return fmt.Errorf("read index %s: %w", entry.SegmentID, err)
 		}
 		for _, service := range index.Services {
-			services[service] = true
+			e.knownServices[service] = true
 		}
 	}
-	return sortedKeys(services), nil
+	return nil
 }
 
 func (e *Engine) IngestSegment(segment Segment) (CatalogEntry, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.ingestSegmentLocked(segment)
+}
 
+func (e *Engine) ingestSegmentLocked(segment Segment) (CatalogEntry, error) {
 	if segment.SegmentID == "" {
 		segment.SegmentID = StableID("segment", len(segment.Events), len(segment.Edges))
 	}
@@ -112,6 +120,9 @@ func (e *Engine) IngestSegment(segment Segment) (CatalogEntry, error) {
 	}
 	if err := e.appendCatalog(entry); err != nil {
 		return CatalogEntry{}, err
+	}
+	for _, service := range index.Services {
+		e.knownServices[service] = true
 	}
 	return entry, nil
 }

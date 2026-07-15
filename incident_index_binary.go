@@ -9,9 +9,9 @@ import (
 	"sort"
 )
 
-// Bumped from CROS0INC when anchors gained exclusive latency; the store is
-// derived, so old segments are re-ingested rather than migrated.
-const incidentIndexMagic = "CROS1INC"
+// CROS2 adds span identity and exact interval bounds. ReadBestIncidentIndex
+// rebuilds older indexes from their compact segment when possible.
+const incidentIndexMagic = "CROS2INC"
 
 func WriteIncidentIndexBinary(index IncidentIndex, dir string) error {
 	file, err := os.Create(filepath.Join(dir, "incident_index.bin"))
@@ -106,7 +106,7 @@ func ReadIncidentIndexBinary(dir string) (IncidentIndex, error) {
 		return IncidentIndex{}, err
 	}
 	index := IncidentIndex{
-		FormatVersion: "cros-incident-index-bin-v0",
+		FormatVersion: "cros-incident-index-bin-v2",
 		SegmentID:     segmentID,
 		ServiceSpans:  map[string][]IncidentSpanAnchor{},
 		TraceSpans:    map[string][]IncidentSpanAnchor{},
@@ -173,19 +173,39 @@ func ReadBestIncidentIndex(dir string) (IncidentIndex, error) {
 	if err == nil {
 		return index, nil
 	}
-	return ReadIncidentIndex(dir)
+	jsonIndex, jsonErr := ReadIncidentIndex(dir)
+	if jsonErr == nil && jsonIndex.FormatVersion == "cros-incident-index-v2" {
+		return jsonIndex, nil
+	}
+	segment, segmentErr := ReadCompactCROS(filepath.Join(dir, "compact_cros.bin"))
+	if segmentErr == nil {
+		if jsonErr == nil {
+			segment.SegmentID = jsonIndex.SegmentID
+		}
+		return BuildIncidentIndex(segment), nil
+	}
+	if jsonErr == nil {
+		// Last-resort compatibility for a damaged compact file. These anchors do
+		// not carry parent identity, so explain safely falls back to inclusive
+		// latency instead of treating a missing exclusive value as zero.
+		return jsonIndex, nil
+	}
+	return IncidentIndex{}, fmt.Errorf("read incident index: binary: %v; json: %v; compact rebuild: %w", err, jsonErr, segmentErr)
 }
 
 func writeIncidentSpanAnchor(w *bufio.Writer, anchor IncidentSpanAnchor) error {
 	if err := writeU32(w, uint32(anchor.Ordinal)); err != nil {
 		return err
 	}
-	for _, value := range []string{anchor.EventID, anchor.TraceID, anchor.Service, anchor.OperationName, anchor.StatusCode} {
+	for _, value := range []string{anchor.EventID, anchor.TraceID, anchor.SpanID, anchor.ParentSpanID, anchor.Service, anchor.OperationName, anchor.StatusCode} {
 		if err := writeString(w, value); err != nil {
 			return err
 		}
 	}
 	if err := writeI64(w, anchor.TsStartNS); err != nil {
+		return err
+	}
+	if err := writeI64(w, anchor.TsEndNS); err != nil {
 		return err
 	}
 	if err := writeF64(w, anchor.LatencyMS); err != nil {
@@ -210,6 +230,14 @@ func readIncidentSpanAnchor(r *bufio.Reader) (IncidentSpanAnchor, error) {
 	if err != nil {
 		return IncidentSpanAnchor{}, err
 	}
+	spanID, err := readString(r)
+	if err != nil {
+		return IncidentSpanAnchor{}, err
+	}
+	parentSpanID, err := readString(r)
+	if err != nil {
+		return IncidentSpanAnchor{}, err
+	}
 	service, err := readString(r)
 	if err != nil {
 		return IncidentSpanAnchor{}, err
@@ -223,6 +251,10 @@ func readIncidentSpanAnchor(r *bufio.Reader) (IncidentSpanAnchor, error) {
 		return IncidentSpanAnchor{}, err
 	}
 	ts, err := readI64(r)
+	if err != nil {
+		return IncidentSpanAnchor{}, err
+	}
+	tsEnd, err := readI64(r)
 	if err != nil {
 		return IncidentSpanAnchor{}, err
 	}
@@ -242,9 +274,12 @@ func readIncidentSpanAnchor(r *bufio.Reader) (IncidentSpanAnchor, error) {
 		Ordinal:            int(ordinal),
 		EventID:            eventID,
 		TraceID:            traceID,
+		SpanID:             spanID,
+		ParentSpanID:       parentSpanID,
 		Service:            service,
 		OperationName:      operation,
 		TsStartNS:          ts,
+		TsEndNS:            tsEnd,
 		LatencyMS:          latency,
 		ExclusiveLatencyMS: exclusive,
 		StatusCode:         status,

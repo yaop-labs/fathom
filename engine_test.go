@@ -293,6 +293,38 @@ func TestUnseenServiceIsLearnedFromStore(t *testing.T) {
 	}
 }
 
+func TestKnownServicesAreCachedAfterOpen(t *testing.T) {
+	root := t.TempDir()
+	engine, err := OpenEngine(root)
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	end := baseTS + 10_000_000
+	alpha := EventAtom{EventID: "cache-alpha", TsStartNS: baseTS, TsEndNS: &end, SignalKind: SignalSpan, ServiceName: "alpha", TraceID: "cache-trace-a", SpanID: "cache-span-a"}
+	entry, err := engine.IngestEvents("cache-first", []EventAtom{alpha}, DefaultEncodeOptions())
+	if err != nil {
+		t.Fatalf("ingest alpha: %v", err)
+	}
+
+	reopened, err := OpenEngine(root)
+	if err != nil {
+		t.Fatalf("reopen engine: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root, entry.Path, "segment_index.bin")); err != nil {
+		t.Fatalf("remove index after cache warmup: %v", err)
+	}
+	services, err := reopened.KnownServices()
+	if err != nil || len(services) != 1 || services[0] != "alpha" {
+		t.Fatalf("known services must come from the engine cache, got %v err=%v", services, err)
+	}
+
+	betaEnd := baseTS + 20_000_000
+	beta := EventAtom{EventID: "cache-beta", TsStartNS: baseTS + 10_000_000, TsEndNS: &betaEnd, SignalKind: SignalSpan, ServiceName: "beta", TraceID: "cache-trace-b", SpanID: "cache-span-b"}
+	if _, err := reopened.IngestEvents("cache-second", []EventAtom{beta}, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest must not rescan old segment indexes: %v", err)
+	}
+}
+
 func TestExclusiveRankingBlamesChildNotRoot(t *testing.T) {
 	engine, err := OpenEngine(t.TempDir())
 	if err != nil {
@@ -423,5 +455,109 @@ func TestDegradationRankingPrefersChangedOperation(t *testing.T) {
 	}
 	if top.DegradationRatio < 5 {
 		t.Fatalf("pricing degraded ~20x, ratio too low: %+v", top)
+	}
+
+	recall, err := engine.ExplainRecall(ExplainFilter{Service: "entry", StartNS: injectNS, Limit: 5, Ranking: "degradation"})
+	if err != nil {
+		t.Fatalf("degradation recall: %v", err)
+	}
+	if !recall.TopCandidateMatch || recall.CandidateCauseRecall != 1 {
+		t.Fatalf("indexed and full degradation ranking must share one baseline: %+v", recall)
+	}
+}
+
+func TestDegradationRankingRequiresStart(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	if _, err := engine.Explain(ExplainFilter{Service: "svc", Ranking: "degradation"}); err == nil {
+		t.Fatal("expected degradation without start_ns to fail")
+	}
+}
+
+func TestExclusiveRankingJoinsTraceAcrossSegments(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	rootEnd := baseTS + 500_000_000
+	childEnd := baseTS + 490_000_000
+	root := EventAtom{
+		EventID: "split-root-event", TsStartNS: baseTS, TsEndNS: &rootEnd,
+		SignalKind: SignalSpan, ServiceName: "frontend", TraceID: "split-trace", SpanID: "split-root",
+		OperationName: "GET /", StatusCode: "ok",
+	}
+	child := EventAtom{
+		EventID: "split-child-event", TsStartNS: baseTS + 10_000_000, TsEndNS: &childEnd,
+		SignalKind: SignalSpan, ServiceName: "database", TraceID: "split-trace", SpanID: "split-child",
+		ParentSpanID: "split-root", OperationName: "SELECT orders", StatusCode: "ok",
+	}
+	if _, err := engine.IngestEvents("split-root-segment", []EventAtom{root}, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest root: %v", err)
+	}
+	if _, err := engine.IngestEvents("split-child-segment", []EventAtom{child}, DefaultEncodeOptions()); err != nil {
+		t.Fatalf("ingest child: %v", err)
+	}
+
+	bundle, err := engine.Explain(ExplainFilter{Service: "frontend", Limit: 5})
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	if len(bundle.CandidateCauses) == 0 || bundle.CandidateCauses[0].Service != "database" {
+		t.Fatalf("cross-segment child must outrank its parent, got %+v", bundle.CandidateCauses)
+	}
+	recall, err := engine.ExplainRecall(ExplainFilter{Service: "frontend", Limit: 5})
+	if err != nil {
+		t.Fatalf("explain recall: %v", err)
+	}
+	if !recall.TopCandidateMatch || recall.CandidateCauseRecall != 1 {
+		t.Fatalf("full reconstruction must expand the same cross-segment trace context: %+v", recall)
+	}
+}
+
+func TestLegacyIncidentIndexRebuildsFromCompactSegment(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	rootEnd := baseTS + 500_000_000
+	childEnd := baseTS + 490_000_000
+	events := []EventAtom{
+		{EventID: "legacy-root", TsStartNS: baseTS, TsEndNS: &rootEnd, SignalKind: SignalSpan, ServiceName: "frontend", TraceID: "legacy-trace", SpanID: "legacy-root", OperationName: "GET /", StatusCode: "ok"},
+		{EventID: "legacy-child", TsStartNS: baseTS + 10_000_000, TsEndNS: &childEnd, SignalKind: SignalSpan, ServiceName: "database", TraceID: "legacy-trace", SpanID: "legacy-child", ParentSpanID: "legacy-root", OperationName: "SELECT", StatusCode: "ok"},
+	}
+	entry, err := engine.IngestEvents("legacy-segment", events, DefaultEncodeOptions())
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	dir := filepath.Join(engine.Root, entry.Path)
+	legacy := BuildIncidentIndex(EncodeSegment(events, "legacy-segment"))
+	legacy.FormatVersion = "cros-incident-index-v0"
+	for service, anchors := range legacy.ServiceSpans {
+		for i := range anchors {
+			anchors[i].SpanID = ""
+			anchors[i].ParentSpanID = ""
+			anchors[i].TsEndNS = 0
+			anchors[i].ExclusiveLatencyMS = 0
+		}
+		legacy.ServiceSpans[service] = anchors
+	}
+	if err := WriteIncidentIndex(legacy, dir); err != nil {
+		t.Fatalf("write legacy json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "incident_index.bin"), []byte("CROS0INC"), 0o644); err != nil {
+		t.Fatalf("write legacy binary marker: %v", err)
+	}
+
+	loaded, err := ReadBestIncidentIndex(dir)
+	if err != nil {
+		t.Fatalf("read best: %v", err)
+	}
+	if loaded.FormatVersion != "cros-incident-index-v2" || len(loaded.TraceSpans["legacy-trace"]) != 2 {
+		t.Fatalf("expected v2 index rebuilt from compact segment, got %+v", loaded)
+	}
+	if loaded.TraceSpans["legacy-trace"][0].SpanID == "" {
+		t.Fatalf("rebuilt anchors must restore span identity: %+v", loaded.TraceSpans["legacy-trace"])
 	}
 }

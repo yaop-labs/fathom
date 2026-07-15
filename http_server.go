@@ -168,7 +168,12 @@ func (s *HTTPServer) ingestEvents(r *http.Request, events []EventAtom) (CatalogE
 }
 
 func (s *HTTPServer) explain(w http.ResponseWriter, r *http.Request) {
-	bundle, err := s.Engine.Explain(explainFilterFromRequest(r))
+	filter := explainFilterFromRequest(r)
+	if err := validateExplainFilter(filter); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	bundle, err := s.Engine.Explain(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -177,7 +182,12 @@ func (s *HTTPServer) explain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) explainRecall(w http.ResponseWriter, r *http.Request) {
-	report, err := s.Engine.ExplainRecall(explainFilterFromRequest(r))
+	filter := explainFilterFromRequest(r)
+	if err := validateExplainFilter(filter); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	report, err := s.Engine.ExplainRecall(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -186,7 +196,12 @@ func (s *HTTPServer) explainRecall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) readiness(w http.ResponseWriter, r *http.Request) {
-	report, err := s.Engine.Readiness(explainFilterFromRequest(r))
+	filter := explainFilterFromRequest(r)
+	if err := validateExplainFilter(filter); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	report, err := s.Engine.Readiness(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

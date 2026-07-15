@@ -81,17 +81,42 @@ type CandidateCause struct {
 }
 
 func (e *Engine) Explain(filter ExplainFilter) (IncidentBundle, error) {
+	filter, preStats, err := e.prepareExplain(filter)
+	if err != nil {
+		return IncidentBundle{}, err
+	}
+	return e.explainWithBaseline(filter, preStats)
+}
+
+func (e *Engine) prepareExplain(filter ExplainFilter) (ExplainFilter, map[string]opBaseline, error) {
 	if filter.Limit <= 0 {
 		filter.Limit = 5
 	}
-	var preStats map[string]opBaseline
-	if filter.Ranking == "degradation" && filter.StartNS > 0 {
-		var err error
-		preStats, err = e.preWindowExclusiveStats(filter.StartNS)
-		if err != nil {
-			return IncidentBundle{}, err
-		}
+	if err := validateExplainFilter(filter); err != nil {
+		return ExplainFilter{}, nil, err
 	}
+	if filter.Ranking != "degradation" {
+		return filter, nil, nil
+	}
+	preStats, err := e.preWindowExclusiveStats(filter.StartNS)
+	return filter, preStats, err
+}
+
+func validateExplainFilter(filter ExplainFilter) error {
+	switch filter.Ranking {
+	case "", "exclusive", "inclusive":
+		return nil
+	case "degradation":
+		if filter.StartNS <= 0 {
+			return fmt.Errorf("degradation ranking requires start_ns")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown candidate ranking %q", filter.Ranking)
+	}
+}
+
+func (e *Engine) explainWithBaseline(filter ExplainFilter, preStats map[string]opBaseline) (IncidentBundle, error) {
 	queryFilter := QueryFilter{
 		Kind:    QueryAll,
 		Service: filter.Service,
@@ -133,31 +158,40 @@ type opBaseline struct {
 }
 
 // preWindowExclusiveStats aggregates exclusive latency per operation from
-// incident anchors recorded before beforeNS. Anchors already carry
-// precomputed self time, so the baseline stays index-only.
+// incident anchors recorded before beforeNS. It recomputes self time across
+// all selected segments while remaining index-only.
 func (e *Engine) preWindowExclusiveStats(beforeNS int64) (map[string]opBaseline, error) {
 	plan, err := e.Plan(QueryFilter{Kind: QueryAll, EndNS: beforeNS - 1})
 	if err != nil {
 		return nil, err
 	}
-	stats := map[string]opBaseline{}
+	var anchors []IncidentSpanAnchor
 	for _, entry := range plan.Selected {
 		index, err := ReadBestIncidentIndex(filepath.Join(e.Root, entry.Path))
 		if err != nil {
 			return nil, err
 		}
-		for service, anchors := range index.ServiceSpans {
-			for _, anchor := range anchors {
-				if anchor.TsStartNS >= beforeNS {
-					continue
-				}
-				key := service + ":" + anchor.OperationName
-				item := stats[key]
-				item.SumExclusiveMS += anchor.ExclusiveLatencyMS
-				item.Count++
-				stats[key] = item
-			}
+		for _, serviceAnchors := range index.ServiceSpans {
+			anchors = append(anchors, serviceAnchors...)
 		}
+	}
+	events := eventsFromIncidentAnchors(anchors)
+	exclusive := exclusiveLatencyBySpan(events)
+	stats := map[string]opBaseline{}
+	for _, event := range events {
+		if event.TsStartNS >= beforeNS {
+			continue
+		}
+		latency, ok := eventLatencyMS(event)
+		if !ok {
+			continue
+		}
+		value := exclusiveLatencyMS(event, latency, exclusive)
+		key := event.ServiceName + ":" + event.OperationName
+		item := stats[key]
+		item.SumExclusiveMS += value
+		item.Count++
+		stats[key] = item
 	}
 	return stats, nil
 }
@@ -174,23 +208,19 @@ func (e *Engine) explainPartialEvents(plan QueryPlan, filter ExplainFilter) ([]E
 
 func (e *Engine) incidentBundleAnchors(plan QueryPlan, filter ExplainFilter) ([]IncidentSpanAnchor, []IncidentSpanAnchor, []IncidentLogAnchor, error) {
 	var anchors []IncidentSpanAnchor
-	traceSpans := map[string][]IncidentSpanAnchor{}
-	var logs []IncidentLogAnchor
+	selectedIndexes := map[string]IncidentIndex{}
 	for _, entry := range plan.Selected {
 		index, err := ReadBestIncidentIndex(filepath.Join(e.Root, entry.Path))
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		selectedIndexes[entry.SegmentID] = index
 		for _, anchor := range index.ServiceSpans[filter.Service] {
 			if !anchorInWindow(anchor, filter.StartNS, filter.EndNS) {
 				continue
 			}
 			anchors = append(anchors, anchor)
 		}
-		for traceID, spans := range index.TraceSpans {
-			traceSpans[traceID] = append(traceSpans[traceID], spans...)
-		}
-		logs = append(logs, index.ErrorLogs...)
 	}
 	sort.Slice(anchors, func(i, j int) bool {
 		if anchors[i].LatencyMS == anchors[j].LatencyMS {
@@ -200,11 +230,56 @@ func (e *Engine) incidentBundleAnchors(plan QueryPlan, filter ExplainFilter) ([]
 	})
 	selectedTraceIDs := traceIDsFromAnchors(slowestIncidentAnchors(anchors, filter.Limit))
 	var selectedSpans []IncidentSpanAnchor
-	for _, traceID := range sortedBoolKeys(selectedTraceIDs) {
-		selectedSpans = append(selectedSpans, traceSpans[traceID]...)
+	var logs []IncidentLogAnchor
+	for _, index := range selectedIndexes {
+		selectedSpans = appendTraceIncidentContext(selectedSpans, index, selectedTraceIDs)
+		logs = append(logs, index.ErrorLogs...)
+	}
+
+	// A trace is not guaranteed to fit in one OTLP export batch. Expand the
+	// context into catalog segments skipped by the service/window plan whenever
+	// their cheap segment index mentions one of the selected trace IDs.
+	catalog, err := e.LoadCatalog()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, entry := range catalog.Segments {
+		if _, ok := selectedIndexes[entry.SegmentID]; ok {
+			continue
+		}
+		dir := filepath.Join(e.Root, entry.Path)
+		segmentIndex, err := ReadBestSegmentIndex(dir)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if !containsAnySorted(segmentIndex.TraceIDs, selectedTraceIDs) {
+			continue
+		}
+		index, err := ReadBestIncidentIndex(dir)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		selectedSpans = appendTraceIncidentContext(selectedSpans, index, selectedTraceIDs)
+		logs = append(logs, index.ErrorLogs...)
 	}
 	selectedLogs := filterIncidentLogs(logs, selectedTraceIDs, filter.StartNS, filter.EndNS)
 	return anchors, selectedSpans, selectedLogs, nil
+}
+
+func appendTraceIncidentContext(dst []IncidentSpanAnchor, index IncidentIndex, traceIDs map[string]bool) []IncidentSpanAnchor {
+	for _, traceID := range sortedBoolKeys(traceIDs) {
+		dst = append(dst, index.TraceSpans[traceID]...)
+	}
+	return dst
+}
+
+func containsAnySorted(values []string, wanted map[string]bool) bool {
+	for value := range wanted {
+		if containsSorted(values, value) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) explainPartialEventsFromServiceOffsets(plan QueryPlan, filter ExplainFilter) ([]EventAtom, []EventAtom, int, int64, error) {
@@ -436,15 +511,7 @@ func metricSignals(events []EventAtom, filter ExplainFilter, limit int) []Metric
 }
 
 func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ranking string, preStats map[string]opBaseline) []CandidateCause {
-	childLatency := map[string]float64{}
-	for _, event := range events {
-		if event.SignalKind != SignalSpan || !traceIDs[event.TraceID] || event.ParentSpanID == "" {
-			continue
-		}
-		if latency, ok := eventLatencyMS(event); ok {
-			childLatency[spanLatencyKey(event.TraceID, event.ParentSpanID)] += latency
-		}
-	}
+	exclusiveLatency := exclusiveLatencyBySpan(events)
 
 	type agg struct {
 		CandidateCause
@@ -472,7 +539,7 @@ func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ra
 		}
 		if latency, ok := eventLatencyMS(event); ok {
 			item.totalLatency += latency
-			item.totalExclusive += exclusiveLatencyMS(event, latency, childLatency)
+			item.totalExclusive += exclusiveLatencyMS(event, latency, exclusiveLatency)
 		}
 	}
 	out := make([]CandidateCause, 0, len(byKey))
@@ -517,14 +584,83 @@ func candidateCauses(events []EventAtom, traceIDs map[string]bool, limit int, ra
 	return out
 }
 
-// exclusiveLatencyMS resolves a span's self time. Events materialized from
-// incident anchors carry it precomputed in exclusive_latency_ms; events read
-// from segments derive it from their direct children within the selection.
-func exclusiveLatencyMS(event EventAtom, latency float64, childLatency map[string]float64) float64 {
-	if precomputed, ok := floatAttr(event.Attrs, "exclusive_latency_ms"); ok {
-		return precomputed
+type spanInterval struct {
+	startNS int64
+	endNS   int64
+}
+
+// exclusiveLatencyBySpan computes wall-clock self time by subtracting the
+// union of direct-child intervals. Intervals are grouped across all selected
+// events, so parent and child may originate from different ingest segments.
+func exclusiveLatencyBySpan(events []EventAtom) map[string]float64 {
+	children := map[string][]spanInterval{}
+	for _, event := range events {
+		if event.SignalKind != SignalSpan || event.TraceID == "" || event.ParentSpanID == "" {
+			continue
+		}
+		start, end, ok := eventInterval(event)
+		if !ok {
+			continue
+		}
+		key := spanLatencyKey(event.TraceID, event.ParentSpanID)
+		children[key] = append(children[key], spanInterval{startNS: start, endNS: end})
 	}
-	return max(0, latency-childLatency[spanLatencyKey(event.TraceID, event.SpanID)])
+
+	out := make(map[string]float64, len(events))
+	for _, event := range events {
+		if event.SignalKind != SignalSpan {
+			continue
+		}
+		start, end, ok := eventInterval(event)
+		if !ok {
+			continue
+		}
+		intervals := children[eventSpanKey(event)]
+		clipped := make([]spanInterval, 0, len(intervals))
+		for _, child := range intervals {
+			left := max(start, child.startNS)
+			right := min(end, child.endNS)
+			if right > left {
+				clipped = append(clipped, spanInterval{startNS: left, endNS: right})
+			}
+		}
+		sort.Slice(clipped, func(i, j int) bool {
+			if clipped[i].startNS == clipped[j].startNS {
+				return clipped[i].endNS < clipped[j].endNS
+			}
+			return clipped[i].startNS < clipped[j].startNS
+		})
+		covered := int64(0)
+		for i := 0; i < len(clipped); {
+			left, right := clipped[i].startNS, clipped[i].endNS
+			i++
+			for i < len(clipped) && clipped[i].startNS <= right {
+				right = max(right, clipped[i].endNS)
+				i++
+			}
+			covered += right - left
+		}
+		out[eventSpanKey(event)] = float64(max(int64(0), end-start-covered)) / 1_000_000
+	}
+	return out
+}
+
+func eventInterval(event EventAtom) (int64, int64, bool) {
+	if event.TsEndNS != nil && *event.TsEndNS > event.TsStartNS {
+		return event.TsStartNS, *event.TsEndNS, true
+	}
+	latency, ok := eventLatencyMS(event)
+	if !ok || latency <= 0 {
+		return 0, 0, false
+	}
+	return event.TsStartNS, event.TsStartNS + int64(latency*1_000_000), true
+}
+
+func exclusiveLatencyMS(event EventAtom, latency float64, exclusive map[string]float64) float64 {
+	if value, ok := exclusive[eventSpanKey(event)]; ok {
+		return value
+	}
+	return latency
 }
 
 func explainEvidence(bundle IncidentBundle) []string {
@@ -621,22 +757,33 @@ func slowestIncidentAnchors(anchors []IncidentSpanAnchor, limit int) []IncidentS
 func eventsFromIncidentAnchors(anchors []IncidentSpanAnchor) []EventAtom {
 	events := make([]EventAtom, 0, len(anchors))
 	for _, anchor := range anchors {
-		attrs := map[string]any{
-			"latency_ms":           anchor.LatencyMS,
-			"exclusive_latency_ms": anchor.ExclusiveLatencyMS,
-		}
+		attrs := map[string]any{"latency_ms": anchor.LatencyMS}
 		events = append(events, EventAtom{
 			EventID:       anchor.EventID,
 			TsStartNS:     anchor.TsStartNS,
+			TsEndNS:       incidentAnchorEnd(anchor),
 			SignalKind:    SignalSpan,
 			ServiceName:   anchor.Service,
 			TraceID:       anchor.TraceID,
+			SpanID:        anchor.SpanID,
+			ParentSpanID:  anchor.ParentSpanID,
 			OperationName: anchor.OperationName,
 			StatusCode:    anchor.StatusCode,
 			Attrs:         attrs,
 		})
 	}
 	return events
+}
+
+func incidentAnchorEnd(anchor IncidentSpanAnchor) *int64 {
+	end := anchor.TsEndNS
+	if end <= anchor.TsStartNS && anchor.LatencyMS > 0 {
+		end = anchor.TsStartNS + int64(anchor.LatencyMS*1_000_000)
+	}
+	if end <= anchor.TsStartNS {
+		return nil
+	}
+	return &end
 }
 
 func eventsFromIncidentLogAnchors(anchors []IncidentLogAnchor) []EventAtom {
